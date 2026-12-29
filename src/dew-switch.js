@@ -1,0 +1,903 @@
+/*!
+ * Dew Switch · 水滴开关
+ * 浏览器原生组件。两个方向各有独立的水滴轨迹、植物变化和声音。
+ * 支持按需加载网页资源或构建成无外部依赖的组件。
+ */
+(() => {
+  'use strict';
+  if (customElements.get('dew-switch')) return;
+  const archive = /* offline-resources */ null;
+  const scriptURL = document.currentScript?.src || location.href;
+  const asset = name => new URL('../assets/'+name,scriptURL).href;
+  if (!archive && location.protocol === 'file:') {
+    const script = document.createElement('script');
+    script.src = new URL('../dist/dew-switch.js',scriptURL).href;
+    script.onerror = () => {
+      const hint = document.createElement('p');
+      hint.textContent = '本地运行请先执行 npm run build，或使用 npm run dev。';
+      document.body.appendChild(hint);
+    };
+    document.head.appendChild(script);
+    return;
+  }
+  const W = 1080, H = 600, CUT = 266, RATE = 30;
+  const TILE = 24, PITCH = 28, COLS = 45, ROWS = 25, CELLS = COLS * ROWS;
+  const clamp = (a, lo = 0, hi = 1) => Math.min(hi, Math.max(lo, a));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const smooth = t => t * t * (3 - 2 * t);
+  const prefersLess = matchMedia('(prefers-reduced-motion: reduce)');
+
+  // 素材只解码一次。任意一帧都可直接寻址，拖动和回拉不依赖播放顺序。
+  function bytes(base64) {
+    if (typeof Uint8Array.fromBase64 === 'function') return Uint8Array.fromBase64(base64);
+    const s = atob(base64), data = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) data[i] = s.charCodeAt(i);
+    return data;
+  }
+  function unpack(info) {
+    const src = bytes(info.lookup), table = new Uint16Array(150 * CELLS);
+    let cursor = 0, previous = 0;
+    for (const frame of info.frameList) {
+      let row = frame * CELLS;
+      for (let i = 0; i < CELLS;) {
+        const op = src[cursor++], count = op & 63, kind = op >>> 6;
+        if (!count || i + count > CELLS) throw Error('Damaged dew texture table');
+        if (kind === 3) {
+          const first = src[cursor++] + (src[cursor++] << 8);
+          for (let j = 0; j < count; j++) table[row + i + j] = first + j;
+        } else {
+          const at = [previous, 6 * CELLS, 81 * CELLS][kind] + i;
+          table.copyWithin(row + i, at, at + count);
+        }
+        i += count;
+      }
+      previous = row;
+    }
+    return table;
+  }
+
+  function loadSheet(data, i) {
+    const img = new Image();
+    img.decoding = 'async';
+    img.fetchPriority = i===0 ? 'high' : 'auto';
+    img.src = archive ? 'data:image/webp;base64,'+data : asset(data);
+    return img.decode().then(() => img);
+  }
+  let resources;
+  function library() {
+    if (resources) return resources;
+    const map = unpack(INFO);
+    const sheets = (archive?.images ?? ['idle.webp','growth.webp','decay.webp']).map(loadSheet);
+    return resources = {
+      map,
+      first: sheets[0],
+      ready: Promise.all(sheets)
+    };
+  }
+  function ellipse(n) {
+    const [x, y, a, b, s] = INFO.ellipses[n];
+    return [x, y - CUT, a, b, s];
+  }
+  function between(n, m, t) {
+    if (t < 0.001) m = n, t = 0;
+    if (t > 0.999) n = m, t = 0;
+    return { n, m, t, a: ellipse(n), b: ellipse(m), light: lerp(INFO.light[n], INFO.light[m], t) };
+  }
+  function sample(f) {
+    // 静止阶段用更稀的采样保留花枝摇动，拖动阶段保留所有原始采样。
+    let l = 0, r = samples.length - 1;
+    while (r - l > 1) {
+      const i = (l + r) >> 1;
+      if (samples[i] <= f) l = i;
+      else r = i;
+    }
+    const x = samples[l], y = samples[r];
+    return between(x % 150, y % 150, clamp((f - x) / (y - x)));
+  }
+
+  // 椭圆坐标系跟随水滴的中心、长短轴和剪切量。先对齐折射层，再混合。
+  // 被水滴遮挡的草地仅从可见的一侧采样，避免快速移动时出现双轮廓。
+  const vertex = `#version 300 es
+    out vec2 spot;
+    void main(){
+      vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+      spot = p * vec2(1080.0, 600.0);
+      gl_Position = vec4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
+    }`;
+  const fragment = `#version 300 es
+    precision highp float;
+    precision highp int;
+    precision highp usampler2D;
+    in vec2 spot;
+    uniform usampler2D cells;
+    uniform sampler2D sheet0, sheet1, sheet2;
+    uniform ivec2 index;
+    uniform vec4 startE, endE;
+    uniform vec2 tilt;
+    uniform float part;
+    out vec4 result;
+    vec4 readAt(vec2 p,int frame){
+      vec2 safe = clamp(p, vec2(0.5), vec2(1079.5,599.5));
+      ivec2 tile = ivec2(safe / 24.0);
+      int id = int(texelFetch(cells, tile + ivec2(0,25*frame),0).r);
+      if(id == 0) return vec4(0.0);
+      vec2 at = vec2(id%146,id/146)*28.0 + 2.0 + safe - vec2(tile)*24.0;
+      if (at.y < 308.0) return textureLod(sheet0, at / vec2(textureSize(sheet0,0)), 0.0);
+      if (at.y < 4396.0) return textureLod(sheet1, (at - vec2(0,308)) / vec2(textureSize(sheet1,0)), 0.0);
+      return textureLod(sheet2, (at - vec2(0,4396)) / vec2(textureSize(sheet2,0)), 0.0);
+    }
+    vec2 unitAt(vec2 p,vec4 e,float s) {
+      float y = (p.y - e.y) / e.w;
+      return vec2((p.x - e.x - s*y) / e.z, y);
+    }
+    vec2 toPixel(vec2 u,vec4 e,float s){
+      return e.xy + e.zw*u + vec2(s*u.y,0);
+    }
+    float edge(vec2 p, vec4 e, float s) {
+      return (length(unitAt(p,e,s))-1.0) * min(e.z,e.w);
+    }
+    void main(){
+      vec2 p = spot;
+      if(index.x == index.y || part <= 0.0) {
+        result = readAt(p,index.x); return;
+      }
+      vec4 now = mix(startE,endE,part);
+      vec2 u = unitAt(p,now,mix(tilt.x,tilt.y,part));
+      float d = (length(u)-1.0)*min(now.z,now.w);
+      vec4 drop = vec4(0.0);
+      if(d < 9.0) {
+        drop = mix(readAt(toPixel(u,startE,tilt.x),index.x),
+                   readAt(toPixel(u,endE,tilt.y),index.y),part);
+        if (d < 1.0) { result = drop; return; }
+      }
+      float alpha = part;
+      if(d < 60.0) {
+        float a = smoothstep(-2.0,6.0,edge(p,startE,tilt.x));
+        float b = smoothstep(-2.0,6.0,edge(p,endE,tilt.y));
+        alpha = part*b / max(0.0001, (1.0-part)*a + part*b);
+      }
+      vec4 garden = mix(readAt(p,index.x), readAt(p,index.y), alpha);
+      result = d < 9.0 ? mix(drop,garden,smoothstep(1.0,9.0,d)) : garden;
+    }`;
+
+  function gpu(canvas, gl, table) {
+    const shaders = [];
+    const program = gl.createProgram(), textures = [];
+    for (const [type, text] of [[gl.VERTEX_SHADER, vertex],[gl.FRAGMENT_SHADER, fragment]]) {
+      const sh = gl.createShader(type);
+      shaders.push(sh);
+      gl.shaderSource(sh, text);
+      gl.compileShader(sh);
+      gl.attachShader(program, sh);
+    }
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS))
+      throw Error(shaders.map(s => gl.getShaderInfoLog(s)).join(' ') + gl.getProgramInfoLog(program));
+    shaders.forEach(s => gl.deleteShader(s));
+    gl.useProgram(program);
+    const u = name => gl.getUniformLocation(program, name);
+    const index = u('index'), a = u('startE'), b = u('endE'), tilt = u('tilt'), t = u('part');
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    for (let i = 0; i < 4; i++) {
+      const obj = gl.createTexture();
+      textures.push(obj);
+      gl.activeTexture(gl.TEXTURE0 + i);
+      gl.bindTexture(gl.TEXTURE_2D, obj);
+      for (const p of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, p, gl.CLAMP_TO_EDGE);
+      for (const p of [gl.TEXTURE_MAG_FILTER, gl.TEXTURE_MIN_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, i ? gl.LINEAR : gl.NEAREST);
+      gl.uniform1i(u(i ? 'sheet' + (i-1) : 'cells'),i);
+      if (!i) {
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        gl.texImage2D(gl.TEXTURE_2D,0,gl.R16UI,COLS,150*ROWS,0,gl.RED_INTEGER,gl.UNSIGNED_SHORT,table);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+      }
+    }
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    return {
+      load(i,img) {
+        gl.activeTexture(gl.TEXTURE1 + i);
+        gl.bindTexture(gl.TEXTURE_2D,textures[i+1]);
+        gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);
+        if (gl.getError() !== gl.NO_ERROR) throw Error('Texture allocation failed');
+      },
+      draw(p) {
+        gl.viewport(0,0,canvas.width,canvas.height);
+        gl.uniform2i(index,p.n,p.m);
+        gl.uniform4f(a,p.a[0],p.a[1],p.a[2],p.a[3]);
+        gl.uniform4f(b,p.b[0],p.b[1],p.b[2],p.b[3]);
+        gl.uniform2f(tilt,p.a[4],p.b[4]);
+        gl.uniform1f(t,p.t);
+        gl.drawArrays(gl.TRIANGLES,0,3);
+      },
+      destroy() {
+        textures.forEach(x => gl.deleteTexture(x));
+        gl.deleteProgram(program);
+      }
+    };
+  }
+
+  // Canvas 2D 兼容路径。只缓存最近的两帧，连续绘制时只替换有变化的区块。
+  function raster(canvas, table) {
+    const ctx = canvas.getContext('2d', {alpha:true}), imgs = [], cache = [];
+    for (let j = 0; j < 2; j++) {
+      const tile = document.createElement('canvas');
+      tile.width = W; tile.height = H;
+      const g = tile.getContext('2d');
+      g.imageSmoothingEnabled = false;
+      cache.push({ tile, g, frame: -1 });
+    }
+    function assemble(n, avoid) {
+      const hit = cache.find(x => x.frame === n);
+      if (hit) return hit.tile;
+      const dest = cache.find(x => x.tile !== avoid);
+      const { g, frame } = dest;
+      for (let k = 0; k < CELLS; k++) {
+        const id = table[n*CELLS+k];
+        if (frame !== -1 && table[frame*CELLS+k] === id) continue;
+        const dx = k%COLS*TILE, dy = Math.floor(k/COLS)*TILE;
+        g.clearRect(dx,dy,TILE,TILE);
+        if (!id) continue;
+        const sx = id%146*PITCH+2, sy = Math.floor(id/146)*PITCH+2;
+        const i = sy < INFO.pages[1] ? 0 : sy < INFO.pages[2] ? 1 : 2;
+        g.drawImage(imgs[i],sx,sy-INFO.pages[i],TILE,TILE,dx,dy,TILE,TILE);
+      }
+      dest.frame = n;
+      return dest.tile;
+    }
+    function draw(p) {
+      const img = assemble(p.n);
+      ctx.setTransform(canvas.width/W,0,0,canvas.height/H,0,0);
+      ctx.clearRect(0,0,W,H);
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = 'source-over';
+      if (p.n === p.m || p.t === 0) {
+        ctx.drawImage(img,0,0);
+        return;
+      }
+      const next = assemble(p.m,img);
+      const e = p.a.map((x,i) => lerp(x,p.b[i],p.t));
+      // 由两侧可见的植被补全水滴外缘。
+      ctx.globalAlpha = 1-p.t;
+      ctx.drawImage(img,0,0);
+      ctx.globalAlpha = p.t;
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.drawImage(next,0,0);
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.globalAlpha = 1;
+      if (Math.abs(p.a[0] - p.b[0]) < .05 && Math.abs(p.a[2] - p.b[2]) < .05) return;
+      const matrix = q => new DOMMatrix([q[2],0,q[4],q[3],q[0],q[1]]);
+      const transform = matrix(e);
+      const ring = (q, scale) => {
+        const poly = new Path2D(), circ = new Path2D();
+        circ.arc(0,0,scale,0,2*Math.PI);
+        poly.addPath(circ, matrix(q));
+        return poly;
+      };
+      const images = [img,next];
+      for (const i of [0,1]) {
+        ctx.save();
+        ctx.clip(ring(i===0 ? p.a : p.b,1.035));
+        ctx.drawImage(images[1-i],0,0);
+        ctx.restore();
+      }
+      ctx.save();
+      ctx.clip(ring(e,1.02));
+      for (const i of [0,1]) {
+        ctx.save();
+        const m = transform.multiply(matrix(i===0 ? p.a : p.b).inverse());
+        ctx.transform(m.a,m.b,m.c,m.d,m.e,m.f);
+        ctx.globalAlpha = i ? p.t : 1;
+        ctx.drawImage(images[i],0,0);
+        ctx.restore();
+      }
+      ctx.restore();
+    }
+    return {
+      load(i,img) { imgs[i] = img; }, draw,
+      destroy() { cache.forEach(({tile}) => tile.width = tile.height = 1); }
+    };
+  }
+
+  // 原片的按压、滑行、落水与鸟鸣分别触发，长按或拖动中止时不会预播后段。
+  let context, recording, soundBytes;
+  function prepareSound() {
+    if (!context || recording || (!archive && !soundBytes)) return;
+    const data = archive ? bytes(archive.sound) : soundBytes;
+    const samples = new Int16Array(data.buffer,data.byteOffset,data.byteLength/2);
+    recording = context.createBuffer(2, samples.length/2, 44100);
+    for (let j=0; j<2; j++) {
+      const track = recording.getChannelData(j);
+      for (let i=0; i<track.length; i++) track[i] = samples[2*i+j] / 32768;
+    }
+  }
+  async function loadSound() {
+    const response = await fetch(asset('water.wav'));
+    if (!response.ok) throw Error('Sound unavailable');
+    const data = new Uint8Array(await response.arrayBuffer());
+    const view = new DataView(data.buffer);
+    for (let pos=12; pos+8<=data.length;) {
+      const len=view.getUint32(pos+4,true);
+      if (view.getUint32(pos)===0x64617461) {
+        soundBytes=data.subarray(pos+8,pos+8+len);
+        prepareSound();
+        return;
+      }
+      pos+=8+len+(len&1);
+    }
+  }
+  function unlock() {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    try {
+      if (!context || context.state === 'closed') {
+        context = new AC({latencyHint:'interactive'});
+        recording = null;
+      }
+      prepareSound();
+      if (context.state !== 'running') context.resume().catch(()=>{});
+    } catch { /* 静音或系统限制不影响开关本身 */ }
+  }
+  class Foley {
+    constructor(host) { this.host=host; this.voices=new Map(); }
+    play(key, start, end, gain=1, loop=false) {
+      if (this.host.muted || !context || !recording || document.hidden) return;
+      this.stop(key);
+      const voice = context.createBufferSource(), level = context.createGain();
+      voice.buffer = recording;
+      voice.connect(level).connect(context.destination);
+      const at = context.currentTime, duration = end - start;
+      level.gain.setValueAtTime(0,at);
+      level.gain.linearRampToValueAtTime(gain,at+.006);
+      if (loop) {
+        voice.loop=true; voice.loopStart=start; voice.loopEnd=end;
+        voice.start(at,start);
+      } else {
+        level.gain.setValueAtTime(gain,at+duration-.019);
+        level.gain.linearRampToValueAtTime(0,at+duration);
+        voice.start(at,start,duration);
+      }
+      const token = { voice, level };
+      this.voices.set(key,token);
+      voice.onended = () => {
+        if (this.voices.get(key) === token) this.voices.delete(key);
+        voice.disconnect(); level.disconnect();
+      };
+    }
+    stop(key, fade=.025) {
+      const item = this.voices.get(key);
+      if (!item) return;
+      const at=context.currentTime, {voice,level}=item;
+      level.gain.cancelScheduledValues(at);
+      level.gain.setValueAtTime(level.gain.value,at);
+      level.gain.linearRampToValueAtTime(0,at+fade);
+      voice.stop(at+fade+.005);
+      this.voices.delete(key);
+    }
+    quiet() { for (const key of this.voices.keys()) this.stop(key); }
+    press(side) {
+      if (this.host.muted) return;
+      unlock();
+      this.quiet();
+      const offset=side?2.5:0;
+      this.play('press',offset+.251,offset+.422,.95);
+    }
+    slide(side,travel=0) {
+      const offset=side?2.5:0;
+      this.play('water',offset+.405+clamp(travel)*.50,offset+1.062,.91);
+    }
+    land(side, short=false) {
+      const offset=side?2.5:0;
+      this.stop('water'); this.stop('scrub');
+      this.play('land',offset+1.069,offset+(short?1.306:2.212),short?.53:.96);
+    }
+    scrub(side, speed) {
+      if (speed < .075) return;
+      const ofs=side?2.5:0;
+      if (!this.voices.has('scrub')) this.play('scrub',ofs+.51,ofs+.997,.66,true);
+      const item = this.voices.get('scrub');
+      if (item) {
+        item.voice.playbackRate.setTargetAtTime(clamp(.85 + speed*.1,.85,1.17),context.currentTime,.03);
+        item.level.gain.setTargetAtTime(clamp(.32+speed*.24,.35,.86),context.currentTime,.028);
+      }
+    }
+  }
+
+  const HOLD = 6.15, IMPACT = 26.12, END = 75;
+  function ratio(side, time) {
+    const p = sample((side ? 81 : 6) + clamp(time,0,END));
+    return clamp((lerp(p.a[0],p.b[0],p.t) - 317) / 445);
+  }
+  // 手势坐标与水滴中心的实测位移之间的反函数。屏幕拖动一厘米，水滴也走一厘米。
+  function atPosition(side, position) {
+    const progress = side ? 1 - position : position;
+    if (progress < .001) return HOLD;
+    const base = side ? 81 : 6;
+    const x0=INFO.ellipses[base+10][0];
+    let last = side ? (762-x0)/445 : (x0-317)/445, time = 10;
+    for (let i=11; i<=28; i++) {
+      const x = INFO.ellipses[base + i][0];
+      const n = side ? (762-x)/445 : (x-317)/445;
+      if (n <= last) continue;
+      if (n >= progress) return lerp(time,i,(progress-last)/(n-last));
+      last=n; time=i;
+    }
+    return 28;
+  }
+
+  const template = document.createElement('template');
+  template.innerHTML = `<style>
+    :host {
+      position:relative; display:inline-block; width: min(100%, 360px);
+      max-width:100%; aspect-ratio:9/5; vertical-align:middle; box-sizing:border-box;
+      outline:none; user-select:none; -webkit-user-select:none;
+      -webkit-tap-highlight-color:transparent; -webkit-touch-callout:none;
+      isolation:isolate;
+    }
+    :host([hidden]){display:none}
+    canvas { position:absolute; display:block; width:100%; height:100%; inset:0;
+             pointer-events:none; touch-action:none }
+    #surface {
+      position:absolute; inset:14.1% 6.25% 12%;
+      border-radius:23.8% / 50%; touch-action:none; cursor:pointer;
+    }
+    #drop { position:absolute; width:38%; height:82%; top:3.6%; left:7.35%;
+      border-radius:50%; cursor:grab; touch-action:none }
+    :host([data-pressed]) #surface, :host([data-pressed]) #drop { cursor:grabbing }
+    :host(:focus-visible:not([data-pointer])) #surface {
+      outline: max(2px, .1em) solid var(--dew-focus, #255d39);
+      outline-offset:5px;
+    }
+    :host([aria-disabled=true]) #surface, :host([aria-disabled=true]) #drop {
+      cursor:not-allowed; touch-action:auto
+    }
+    :host([aria-disabled=true]) canvas {opacity:.56; filter:saturate(.5)}
+    @media (forced-colors:active) {
+      #surface {outline:2px solid ButtonText}
+      :host(:focus-visible:not([data-pointer])) #surface {outline:3px solid Highlight}
+    }
+  </style><canvas width="1080" height="600" aria-hidden="true"></canvas>
+  <div id="surface" part="track" aria-hidden="true"><div id="drop"></div></div>`;
+
+  class DewSwitch extends HTMLElement {
+    static formAssociated = true;
+    static get observedAttributes() { return ['checked','disabled','muted','value']; }
+    constructor() {
+      super();
+      this._internals = this.attachInternals?.();
+      const root = this.attachShadow({mode:'open'});
+      root.append(template.content.cloneNode(true));
+      this._canvas = root.querySelector('canvas');
+      this._surface = root.getElementById('surface');
+      this._drop = root.getElementById('drop');
+      this._audio = new Foley(this);
+      this._tick = this._tick.bind(this);
+      this._frame = 0;
+      this._side = false;
+      this._time = 0;
+      this._mode = 'rest';
+      this._fieldDisabled = false;
+      this._input = null;
+      this._breeze = 0;
+      this._ready = false;
+      this._initialized = false;
+      this._mix = null;
+      this._lastLight = -1;
+    }
+    get checked() { return this.hasAttribute('checked'); }
+    set checked(v) { this.toggleAttribute('checked',!!v); }
+    get disabled() { return this.hasAttribute('disabled'); }
+    set disabled(v) { this.toggleAttribute('disabled',!!v); }
+    get muted() { return this.hasAttribute('muted'); }
+    set muted(v) { this.toggleAttribute('muted',!!v); }
+    get value() { return this.getAttribute('value') ?? 'on'; }
+    set value(v) { this.setAttribute('value',String(v)); }
+    get _locked() { return this.disabled || this._fieldDisabled; }
+    get position() { return ratio(this._side,this._time); }
+    get animating() { return this._mode !== 'rest'; }
+    toggle(force = !this.checked) { this.checked = Boolean(force); return this.checked; }
+
+    connectedCallback() {
+      this._abort = new AbortController();
+      const signal = this._abort.signal;
+      this.setAttribute('role','switch');
+      if (!this.hasAttribute('aria-label') && !this.hasAttribute('aria-labelledby'))
+        this.setAttribute('aria-label','水滴开关');
+      if (!this._initialized) {
+        this._default = this.checked;
+        this._tab = this.getAttribute('tabindex') ?? '0';
+        this._initialized = true;
+      }
+      this._sync();
+      this._settle();
+      const on = (el,event,fn) => el.addEventListener(event,fn.bind(this),{signal});
+      on(this._surface,'pointerdown',this._down);
+      on(this._surface,'pointermove',this._move);
+      on(this._surface,'pointerup',this._up);
+      on(this._surface,'pointercancel',this._cancel);
+      on(this._surface,'lostpointercapture',this._cancel);
+      on(this._surface,'contextmenu',e=>e.preventDefault());
+      on(this,'keydown',this._key);
+      on(this,'blur',()=>this.removeAttribute('data-pointer'));
+      on(this,'click',e=>{
+        if (e.detail===0 && !this._locked && !this._input && !e.defaultPrevented)
+          this._activate(!this.checked);
+      });
+      on(window,'blur',()=>this._cancel());
+      on(document,'visibilitychange',()=>{
+        if (document.hidden) { this._audio.quiet(); this._settle(); }
+        else this._windStart();
+      });
+      on(prefersLess,'change',()=>{ if (prefersLess.matches) this._settle(); else this._windStart(); });
+      this._observer = new IntersectionObserver(entries=>{
+        this._visible=entries[0].isIntersecting;
+        if(this._visible) this._windStart(); else this._windStop();
+      });
+      this._observer.observe(this);
+      this.ready = this._init(signal);
+    }
+    disconnectedCallback() {
+      this._abort?.abort();
+      this._observer?.disconnect();
+      this._windStop();
+      this._audio.quiet();
+      cancelAnimationFrame(this._frame);
+      this._frame=0;
+      this._painter?.destroy();
+      this._painter=null;
+      this.removeAttribute('data-picture');
+      this._ready=false;
+    }
+    attributeChangedCallback(name, old, value) {
+      if (value===old || !this._initialized || !this.isConnected) return;
+      this._sync();
+      if (name === 'checked' && !this._internal) {
+        this._audio.quiet();
+        this._releasePointer();
+        this._prepare();
+        this._aim(this.checked, false);
+      }
+      if (name==='disabled') {
+        if(this._locked){ this._audio.quiet(); this._settle(); }
+        else this._windStart();
+      }
+      if (name==='muted' && this.muted) this._audio.quiet();
+    }
+    formResetCallback() { this.checked = this._default; }
+    formDisabledCallback(disabled) {
+      this._fieldDisabled = disabled;
+      if (this._initialized) this._sync();
+      if (disabled) { this._audio.quiet(); this._settle(); }
+      else this._windStart();
+    }
+    _sync() {
+      this.setAttribute('aria-checked',String(this.checked));
+      this.setAttribute('aria-disabled',String(this._locked));
+      this.setAttribute('tabindex',this._locked?'-1':this._tab);
+      this._internals?.setFormValue?.(this.checked ? this.value : null);
+    }
+    async _init(signal) {
+      const lib=library();
+      let fallback=false;
+      const install = async (plain) => {
+        if (signal.aborted) return;
+        if (plain) {
+          fallback=true;
+          this._painter?.destroy();
+          const replacement = this._canvas.cloneNode(false);
+          this._canvas.replaceWith(replacement);
+          this._canvas = replacement;
+        }
+        const gl = !plain && this._canvas.getContext('webgl2',{
+          alpha:true, antialias:false, premultipliedAlpha:true, depth:false,
+          stencil:false, powerPreference:'low-power', preserveDrawingBuffer:true
+        });
+        if (gl && gl.getParameter(gl.MAX_TEXTURE_SIZE)>=INFO.width) {
+          this._painter=gpu(this._canvas,gl,lib.map);
+          this._canvas.addEventListener('webglcontextlost',event=>{
+            event.preventDefault();
+            if (!fallback && !signal.aborted) install(true);
+          },{once:true,signal});
+        } else if (gl) return install(true);
+        else this._painter=raster(this._canvas,lib.map);
+        const painter = this._painter;
+        this._ready=false;
+        const still=await lib.first;
+        if (signal.aborted || painter!==this._painter) return;
+        painter.load(0,still);
+        const initial = this._side?81:6;
+        this._draw(between(initial,initial,0));
+        this.setAttribute('data-picture','');
+        const imgs = await lib.ready;
+        if (signal.aborted || painter!==this._painter) return;
+        painter.load(1,imgs[1]); painter.load(2,imgs[2]);
+        this._ready=true;
+        this._draw();
+        this._request();
+        this._windStart();
+      };
+      try { await install(false); }
+      catch (err) {
+        if (signal.aborted) return;
+        if (fallback) throw err;
+        await install(true);
+      }
+      if (!signal.aborted) this.dispatchEvent(new Event('ready'));
+      return this;
+    }
+    _pose() {
+      return sample((this._side?81:6) + this._time);
+    }
+    _draw(force) {
+      if (!this._painter || (!this._ready && !force)) return;
+      let p = force || this._pose();
+      if (!force && this._mix) {
+        const f=clamp((performance.now()-this._mix.start)/140);
+        if (f<1) p=between(this._mix.old,p.t<.5?p.n:p.m,smooth(f));
+        else this._mix=null;
+      }
+      this._painter.draw(p);
+      const x = lerp(p.a[0],p.b[0],p.t);
+      this._drop.style.left = ((x-67.5)/945*100 - 19).toFixed(2)+'%';
+      if (this._lastLight !== p.light) {
+        this._lastLight = p.light;
+        this.dispatchEvent(new CustomEvent('dewlight',{detail:p.light}));
+      }
+    }
+    _releasePointer() {
+      const id=this._input?.id;
+      this._input=null;
+      this.removeAttribute('data-pressed');
+      if (id!==undefined && this._surface.hasPointerCapture(id))
+        this._surface.releasePointerCapture(id);
+    }
+    _settle() {
+      this._releasePointer();
+      this._side=this.checked;
+      this._time=0;
+      this._mode='rest';
+      this._mix=null;
+      this._catch=0;
+      this._audible=false;
+      cancelAnimationFrame(this._frame);
+      this._frame=0;
+      this._windStop();
+      this._draw();
+      this._windStart();
+    }
+    // 仅在可见且静止时，取素材末端的轻风动作，花枝随风来回摆动。
+    _windStop() {
+      if (this._breeze) cancelAnimationFrame(this._breeze);
+      this._breeze=0;
+      this._lastWind=null;
+    }
+    _windStart() {
+      if (this._breeze || !this._visible || !this._ready || this._mode!=='rest' ||
+          prefersLess.matches || document.hidden || this._locked || !this.isConnected) return;
+      const start=performance.now()+320;
+      let previous=0, last=0;
+      const step=now=>{
+        if (now>start && now-previous>=42) {
+          previous=now;
+          const t=(now-start)*.001;
+          const travel=(this._side?12:14)*(.5-.5*Math.cos(1.74*t+.14*Math.sin(2.03*t)));
+          if (Math.abs(last-travel)>.1) {
+            this._lastWind=sample((this._side?81:156)-travel);
+            this._draw(this._lastWind);
+            last=travel;
+          }
+        }
+        this._breeze=requestAnimationFrame(step);
+      };
+      this._breeze=requestAnimationFrame(step);
+    }
+    _request() {
+      if (this._frame || !this._ready || !this.isConnected || (this._mode==='rest' && !this._mix)) return;
+      this._previous=performance.now();
+      this._frame=requestAnimationFrame(this._tick);
+    }
+    _prepare() {
+      if (this._lastWind) {
+        const p=this._lastWind;
+        const old=p.t<.5?p.n:p.m;
+        if (old!==(this._side?81:6)) this._mix={old,start:performance.now()};
+      }
+      this._windStop();
+      // 落地前再次操作可以就地反向，落地后从新的一侧按下。
+      if (this._time>=IMPACT && this._mode==='forward') {
+        const last = this._pose();
+        if (this._time < 65 && !prefersLess.matches)
+          this._mix={old:last.t<.5?last.n:last.m,start:performance.now()};
+        this._side=!this._side;
+        this._time=0;
+      }
+      this._catch=0;
+      this._hold=Math.max(this._time,HOLD);
+      this._played=this._time>HOLD;
+      this._landed=false;
+      this._mode='hold';
+    }
+    _aim(target, audible=true) {
+      if (!this._ready && this.hasAttribute('data-picture')) {
+        const n = target ? 81 : 6;
+        this._draw(between(n,n,0));
+        this._mode='rest';
+        this._side=target;
+        this._time=0;
+        this._mix=null;
+        return;
+      }
+      if (prefersLess.matches || document.hidden) {
+        if (audible) this._audio.land(!target,true);
+        this._settle(); return;
+      }
+      this._audible=audible && !this.muted;
+      this._mode = target !== this._side ? 'forward':'back';
+      if (audible && this._mode==='forward' && this._time>=HOLD && this._time<IMPACT-2) {
+        this._played=true;
+        this._audio.slide(this._side,clamp((this._time-HOLD)/(IMPACT-HOLD)));
+      }
+      if (this._mode==='back') {
+        this._audio.stop('water');
+        this._audio.stop('scrub');
+      }
+      this._request();
+    }
+    _commit(value) {
+      if (this.checked===value) return;
+      this._internal=true;
+      try { this.checked=value; } finally { this._internal=false; }
+      this.dispatchEvent(new Event('input',{bubbles:true,composed:true}));
+      this.dispatchEvent(new Event('change',{bubbles:true,composed:true}));
+    }
+    _activate(value) {
+      if (this._locked || value===this.checked) return;
+      this._prepare();
+      this._audio.press(this._side);
+      this._aim(value);
+      this._commit(value);
+      if (prefersLess.matches || document.hidden) this._settle();
+    }
+    _down(e) {
+      if (this._locked || this._input || e.button !== 0 || !e.isPrimary) return;
+      e.preventDefault();
+      this.setAttribute('data-pointer','');
+      this.focus({preventScroll:true});
+      this._prepare();
+      const rect=this._canvas.getBoundingClientRect();
+      const origin=this.position;
+      const travel=rect.width*445/W;
+      const cx=rect.left + rect.width*(317+origin*445)/W;
+      this._input={
+        id:e.pointerId, startX:e.clientX, startY:e.clientY, startValue:this.checked,
+        rect, travel, origin, overDrop:Math.abs(e.clientX-cx) < rect.width*.177,
+        x:e.clientX, at:performance.now(), speed:0, target:origin, drag:false
+      };
+      this._surface.setPointerCapture(e.pointerId);
+      this.toggleAttribute('data-pressed',true);
+      this._audible=true;
+      this._audio.press(this._side);
+      this._request();
+    }
+    _move(e) {
+      const g=this._input;
+      if (!g || e.pointerId!==g.id || this._locked) return;
+      const dx=e.clientX-g.startX, dy=e.clientY-g.startY;
+      if (!g.drag && Math.abs(dx)<clamp(g.travel*.024,3,7)) return;
+      if (!g.drag && Math.abs(dy)>Math.abs(dx)*2 && Math.abs(dy)>15) return;
+      if (!g.drag) {
+        g.drag=true;
+        this._mode='drag';
+        this._audio.stop('water');
+      }
+      const now=performance.now();
+      const elapsed=clamp(now-g.at,5,90);
+      const speed = (e.clientX-g.x)/g.travel*1000/elapsed;
+      if (e.clientX!==g.x) {
+        g.speed=lerp(g.speed,speed,.65);
+        g.x=e.clientX; g.at=now;
+      }
+      g.target=clamp(g.overDrop ? g.origin+dx/g.travel :
+        (e.clientX-g.rect.left-g.rect.width*317/W)/g.travel);
+      g.goal=atPosition(this._side,g.target);
+      if (!prefersLess.matches) this._audio.scrub(this._side,Math.abs(g.speed));
+      this._request();
+    }
+    _up(e) {
+      const g=this._input;
+      if (!g || e.pointerId!==g.id) return;
+      if (e.clientX!==g.x) this._move(e);
+      if (!this.muted && context?.state!=='running') unlock();
+      this._audio.stop('scrub');
+      const elapsed=performance.now()-g.at;
+      let value=!g.startValue;
+      if (g.drag) {
+        const flick=elapsed<85 && Math.abs(g.speed)>1.35 &&
+          Math.abs(g.target-g.origin)>.105 && g.target>.055 && g.target<.945;
+        value=flick?g.speed>0:g.target>.5;
+        if (value!==this._side) this._catch=Math.max(0,g.goal-this._time);
+      } else if (Math.abs(e.clientY-g.startY)>Math.max(15,g.rect.height*.27) ||
+                 Math.abs(e.clientX-g.startX)>g.rect.width*.06) {
+        return this._cancel();
+      }
+      this._releasePointer();
+      this._aim(value);
+      this._commit(value);
+      if (prefersLess.matches || document.hidden) this._settle();
+    }
+    _cancel(e) {
+      if (!this._input || (e?.pointerId!=null && e.pointerId!==this._input.id)) return;
+      this._audio.quiet();
+      this._releasePointer();
+      this._aim(this.checked,false);
+    }
+    _key(e) {
+      this.removeAttribute('data-pointer');
+      if (this._locked || e.altKey || e.ctrlKey || e.metaKey) return;
+      if (e.key==='Escape' && this._input) { e.preventDefault(); return this._cancel(); }
+      if (this._input) return;
+      let value;
+      if (e.key===' ' || e.key==='Enter') value=!this.checked;
+      else if (e.key==='ArrowRight' || e.key==='End' || e.key==='ArrowUp') value=true;
+      else if (e.key==='ArrowLeft' || e.key==='Home' || e.key==='ArrowDown') value=false;
+      else return;
+      e.preventDefault();
+      if (!e.repeat) this._activate(value);
+    }
+    _tick(now) {
+      this._frame=0;
+      if (!this._ready || !this.isConnected) return;
+      const dt=clamp((now-this._previous)/1000,0,.09);
+      this._previous=now;
+      const mode=this._mode;
+      let more=true;
+      if (mode==='hold') {
+        if (!prefersLess.matches) this._time=Math.min(this._hold,this._time+RATE*dt);
+        more=this._time<this._hold && !prefersLess.matches;
+      } else if (mode==='drag' && this._input) {
+        const g=this._input;
+        this._time=lerp(this._time,g.goal,1-Math.exp(-dt*36));
+        if (Math.abs(this._time-g.goal)<.009 || prefersLess.matches) this._time=g.goal;
+        if (now-g.at>64) this._audio.stop('scrub',.043);
+        more=this._time!==g.goal || now-g.at<=64;
+      } else if (mode==='forward') {
+        const gain=this._catch*(1-Math.exp(-dt*23));
+        this._catch-=gain;
+        this._time=Math.min(END,this._time+RATE*dt+gain);
+        if (!this._played && this._time>=HOLD) {
+          this._played=true;
+          if (this._audible && this._time<IMPACT-2) this._audio.slide(this._side);
+        }
+        if (!this._landed && this._time>=IMPACT) {
+          this._landed=true;
+          if (this._audible) this._audio.land(this._side);
+        }
+        if (this._time>=END) return this._settle();
+      } else if (mode==='back') {
+        this._time=Math.max(0,this._time-dt*43);
+        if (this._time<=0) {
+          if (this._audible && this._played) this._audio.land(!this._side,true);
+          return this._settle();
+        }
+      } else more=false;
+      this._draw();
+      if (more || this._mix) this._frame=requestAnimationFrame(this._tick);
+    }
+  }
+
+  let INFO, samples;
+  function register(info) {
+    INFO = info;
+    samples = [...info.frameList, 156].sort((a,b)=>a-b);
+    if (!customElements.get('dew-switch')) customElements.define('dew-switch',DewSwitch);
+  }
+  if (archive) register(archive.motion);
+  else {
+    fetch(asset('motion.json'),{priority:'high'})
+      .then(r=>{ if (!r.ok) throw Error('Motion unavailable'); return r.json(); })
+      .then(register)
+      .catch(err=>console.error('水滴开关加载失败',err));
+    loadSound().catch(()=>{ /* 声音加载失败时，仍可正常操作 */ });
+  }
+})();
