@@ -5,7 +5,6 @@ const progress = document.getElementById('progress');
 const value = document.getElementById('percent');
 const message = document.getElementById('activity');
 const retry = document.getElementById('retry');
-const local = location.protocol === 'file:';
 let shown = -1;
 
 function renderProgress(percent) {
@@ -13,11 +12,12 @@ function renderProgress(percent) {
   shown = percent;
   value.textContent = percent + '%';
   progress.setAttribute('aria-valuenow', String(percent));
-  progress.style.setProperty('--loaded', percent + '%');
-  message.textContent = percent === 100 ? '正在准备画面' : (local ? '正在载入' : '正在加载');
+  progress.style.setProperty('--loaded', String(percent/100));
 }
 renderProgress(0);
-document.addEventListener('dewprogress', e => renderProgress(e.detail.percent));
+document.addEventListener('dewprogress', e => {
+  if(!start.classList.contains('failed')) renderProgress(Math.min(99,e.detail.percent));
+});
 document.addEventListener('dewerror', e => {
   start.classList.add('failed');
   progress.removeAttribute('aria-valuenow');
@@ -27,7 +27,6 @@ document.addEventListener('dewerror', e => {
 retry.addEventListener('click', () => location.reload());
 dew.addEventListener('ready', () => {
   renderProgress(100);
-  message.textContent = '加载完成';
   requestAnimationFrame(() => {
     document.body.classList.add('ready');
     start.setAttribute('aria-hidden','true');

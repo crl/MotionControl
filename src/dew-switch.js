@@ -510,7 +510,7 @@
       dest.frame = n;
       return dest.tile;
     }
-    function draw(p) {
+    function recorded(p) {
       const img = assemble(p.n);
       ctx.setTransform(canvas.width/W,0,0,canvas.height/H,0,0);
       ctx.clearRect(0,0,W,H);
@@ -558,9 +558,97 @@
       }
       ctx.restore();
     }
+    // 没有 WebGL 时共享同一套弹簧、湿度和花朵姿态，用裁切放大近似折射。
+    function layer() {
+      const surface=document.createElement('canvas');
+      surface.width=W; surface.height=H;
+      return surface.getContext('2d');
+    }
+    const soil=layer(), grass=layer(), frame=layer();
+    function landscape(f){
+      const map=imgs[3];
+      soil.clearRect(0,0,W,H);
+      grass.clearRect(0,0,W,H);
+      soil.drawImage(map,0,0,W,H,0,0,W,H);
+      grass.drawImage(map,0,H,W,H,0,0,W,H);
+      const mask=grass.createLinearGradient(f.front-55,0,f.front+45,0);
+      mask.addColorStop(0,'white');
+      mask.addColorStop(1,'transparent');
+      soil.save(); grass.save();
+      grass.globalCompositeOperation='destination-in';
+      soil.globalCompositeOperation='destination-out';
+      soil.fillStyle=grass.fillStyle=mask;
+      for(const layer of [soil,grass]) layer.fillRect(0,0,W,H);
+      soil.globalCompositeOperation='lighter';
+      soil.drawImage(grass.canvas,0,0);
+      soil.restore(); grass.restore();
+      for(let i=0;i<INFO.flowers.length;i++){
+        const j=4*i, a=f.bend[j+2];
+        if(a<.001) continue;
+        const [x,y,r]=INFO.flowers[i], c=f.bend[j], s=f.bend[j+1];
+        soil.save();
+        soil.setTransform(c,s,-s,c,f.bloom[j],f.bloom[j+1]);
+        soil.scale(f.bloom[j+2],f.bloom[j+3]);
+        soil.globalAlpha=a;
+        soil.beginPath(); soil.arc(0,0,1,0,Math.PI*2); soil.clip();
+        soil.drawImage(map,x-r,H*2+y-r,2*r,2*r,-1,-1,2,2);
+        soil.restore();
+      }
+    }
+    function lens(f){
+      const [x,y,a,b,slope]=f.e;
+      frame.clearRect(0,0,W,H);
+      frame.drawImage(soil.canvas,0,0);
+      frame.save();
+      frame.transform(a,0,slope,b,x,y);
+      const shade=frame.createRadialGradient(.12,.15,.58,.12,.15,1.15);
+      shade.addColorStop(0,'#130f0080');
+      shade.addColorStop(.71,'#130f005e');
+      shade.addColorStop(1,'#130f0000');
+      frame.fillStyle=shade;
+      frame.fillRect(-1.3,-1.3,2.6,2.6);
+      frame.beginPath(); frame.arc(0,0,1,0,Math.PI*2); frame.clip();
+      frame.drawImage(soil.canvas,x-a*.661+f.speed*4,y-b*.661,1.322*a,1.322*b,-1,-1,2,2);
+      const rim=frame.createRadialGradient(0,0,0,0,0,1);
+      for(const [at,color] of [[0,'#0a17140a'],[.69,'#0c101322'],[.89,'#c0d5ec3f'],
+                                [.953,'#dbe7f080'],[.98,'#ecdbaa78'],[.994,'#ecf4ecd2'],[1,'#40352785']])
+        rim.addColorStop(at,color);
+      frame.fillStyle=rim;
+      frame.fillRect(-1,-1,2,2);
+      const offset=(x-540)/3700+f.speed*.038;
+      frame.drawImage(imgs[3],360,1800,360,360,-1.012-offset,-1.012,2.024,2.024);
+      const glint=frame.createRadialGradient(-.56,-.62,0,-.56,-.62,.31);
+      const tint=Math.round(255-f.wet*88)+','+Math.round(211+f.wet*38)+',127';
+      glint.addColorStop(0,'rgba('+tint+',.64)');
+      glint.addColorStop(.19,'rgba('+tint+',.19)');
+      glint.addColorStop(1,'rgba('+tint+',0)');
+      frame.fillStyle=glint;
+      frame.fillRect(-1,-1,2,2);
+      frame.restore();
+    }
+    function draw(p){
+      const f=p.fluid;
+      if(!f?.amount) return recorded(p);
+      landscape(f); lens(f);
+      if(f.amount<1 || f.splash) recorded(p);
+      else ctx.clearRect(0,0,W,H);
+      ctx.save();
+      if(!f.splash && f.amount<1){
+        ctx.globalCompositeOperation='destination-out';
+        ctx.globalAlpha=f.amount;
+        ctx.fillRect(0,0,W,H);
+        ctx.globalCompositeOperation='lighter';
+      }
+      ctx.globalAlpha=f.amount;
+      ctx.drawImage(frame.canvas,0,0);
+      ctx.restore();
+    }
     return {
       load(i,img) { imgs[i] = img; }, draw,
-      destroy() { cache.forEach(({tile}) => tile.width = tile.height = 1); }
+      destroy() {
+        for(const c of [...cache.map(x=>x.tile),soil.canvas,grass.canvas,frame.canvas])
+          c.width=c.height=1;
+      }
     };
   }
 
@@ -692,6 +780,72 @@
     return 28;
   }
 
+  // 水滴上按下时保留抓取偏移，草地上按下时直接定位到指针。
+  // 滑出端点后把多余行程丢掉，回拖 1px 即可离开端点。
+  function follow(g,x,now) {
+    const dx=(x-g.x)/g.travel;
+    const previous=g.target;
+    const contact=clamp((x-g.left)/g.travel);
+    const next=g.overDrop?clamp(previous+dx):contact;
+    const dt=clamp(now-g.at,5,90);
+    g.x=x;
+    g.target=next;
+    g.speed=lerp(g.speed,clamp(dx*1000/dt,-7,7),1-Math.exp(-dt/22));
+    g.at=now;
+    const path=g.path;
+    if(!g.overDrop && path.length===1) path[0].p=clamp((g.startX-g.left)/g.travel);
+    path.push({p:next,t:now});
+    while(path.length>2 && path[1].t<now-88) path.shift();
+
+    // 手指可能抓在内缘，已经跨过中线时水滴中心还在起始侧。
+    // 记住有效的顺向拖动，只有明确拉回起点附近才解除吸附。
+    // 回弹途中再次抓住水滴，以屏幕上的实际位置为准。
+    const dir=g.origin>=.5?-1:1;
+    const travel=(x-g.startX)*dir;
+    const progress=dir>0?next:1-next;
+    const finger=dir>0?contact:1-contact;
+    const threshold=clamp(.18*g.travel,16,48);
+    g.maxPull=Math.max(g.maxPull,travel);
+    g.excursion=Math.max(g.excursion,Math.abs(x-g.startX));
+    if(g.overDrop){
+      if(dx*dir>0 && (travel>=threshold-.5 || (travel>=9 && finger>=.5))) g.armed=true;
+      if(g.armed && ((travel<=threshold*.34 && progress<.14) ||
+          (progress<.22 && g.maxPull-travel>g.travel*.32 && finger<.48))){
+        g.armed=false;
+        g.maxPull=Math.max(0,travel);
+      }
+    }
+  }
+
+  // 水滴是可短拨的开关。草地则按指针落点选边，轻微手抖仍按点击处理。
+  function releaseTarget(g,now) {
+    if(g.excursion<=6 && now-g.downAt<360) return !g.startValue;
+    if(g.armed) return g.origin<.5;
+    const p=g.target, recent=g.path[0], elapsed=now-g.at;
+    const distance=p-recent.p;
+    const speed=distance*1000/clamp(now-recent.t,22,145);
+    const flick=g.overDrop && elapsed<70 && Math.abs(distance)*g.travel>=12 &&
+                Math.abs(speed)>.74 && (p-g.origin)*distance>0;
+    if(flick) return distance>0;
+    if(Math.abs(p-.5)<.006) return g.origin<.5;
+    return p>.5;
+  }
+
+  function glide(from,to,speed) {
+    const d=to-from;
+    const v=clamp(Math.sign(d)*speed,0,6);
+    const duration=Math.abs(d)<.002?0:clamp(.085+.22*Math.sqrt(Math.abs(d))-.017*v,.082,.30);
+    const tangent=clamp(v*duration/Math.max(.001,Math.abs(d)),0,2.6);
+    return {
+      duration,elapsed:0,to,
+      at(t){
+        // 保留松手时的顺向速度，收尾速度为零。位置始终在起点与目标之间。
+        const q=duration?clamp(t/duration):1;
+        return lerp(from,to,smooth(q)+tangent*q*(1-q)*(1-q));
+      }
+    };
+  }
+
   // 指针只指定水滴的水平位置。长短轴、侧倾和草地的湿润速度各自独立。
   // 固定最大积分步长，避免低帧率下弹簧过冲或反向拖动时突然跳变。
   const axes = p => p.a.map((v,i)=>lerp(v,p.b[i],p.t));
@@ -706,18 +860,14 @@
       this.bloom=new Float32Array(INFO.flowers.length*4);
       this.bend=new Float32Array(INFO.flowers.length*4);
     }
-    move(target,dt) {
-      const end=317+445*target;
-      const previous=this.e[0];
-      const x=lerp(previous,end,1-Math.exp(-46*dt));
-      return Math.abs(end-x)<.035 ? end : x;
-    }
+    move(target) { return 317+445*clamp(target); }
     step(x,dt,mode,time,pose) {
-      if (!dt) return;
+      dt=Math.max(1/240,dt);
       this.age+=dt;
-      const fwd=mode==='forward', back=mode==='back';
+      const fwd=mode==='forward', back=mode==='back', rest=mode==='recover';
+      this.recovery=rest?(this.recovery||0)+dt:0;
       const recorded=axes(pose);
-      const join=fwd?smooth(clamp((time-25)/5)):back?smooth(clamp((11-time)/8)):0;
+      const join=rest?smooth(clamp(this.recovery/.175)):fwd?smooth(clamp((time-25)/5)):back?smooth(clamp((11-time)/8)):0;
       if(back) x=lerp(clamp(x,317,762),x,join);
       const distance=x-this.e[0], t=clamp((x-317)/445);
       const velocity=clamp(distance/(dt*890),-1,1);
@@ -741,7 +891,7 @@
       for(let i=1;i<=4;i++) e[i]=lerp(e[i],recorded[i],join);
       this.splash=fwd?smooth(clamp((time-28)/4)):0;
       const enter=smooth(clamp(Math.max(this.age/.14,Math.abs(x-this.initialX)/56)));
-      const leave=back?smooth(clamp((10-time)/8)):fwd?smooth(clamp((time-38)/13)):0;
+      const leave=rest?smooth(clamp(this.recovery/.21)):back?smooth(clamp((10-time)/8)):fwd?smooth(clamp((time-38)/13)):0;
       this.amount=enter*(1-leave);
       this.plants();
     }
@@ -836,6 +986,7 @@
     set value(v) { this.setAttribute('value',String(v)); }
     get _locked() { return this.disabled || this._fieldDisabled; }
     get position() {
+      if(this._input?.drag) return this._input.target;
       if(this._fluid?.amount) return clamp((this._fluid.e[0]-317)/445);
       return ratio(this._side,this._time);
     }
@@ -860,7 +1011,7 @@
       on(this._surface,'pointermove',this._move);
       on(this._surface,'pointerup',this._up);
       on(this._surface,'pointercancel',this._cancel);
-      on(this._surface,'lostpointercapture',this._cancel);
+      on(this._surface,'lostpointercapture',this._lost);
       on(this._surface,'contextmenu',e=>e.preventDefault());
       on(this,'keydown',this._key);
       on(this,'blur',()=>this.removeAttribute('data-pointer'));
@@ -873,7 +1024,12 @@
         if (document.hidden) { this._audio.quiet(); this._settle(); }
         else this._windStart();
       });
-      on(prefersLess,'change',()=>{ if (prefersLess.matches) this._settle(); else this._windStart(); });
+      on(prefersLess,'change',()=>{
+        // 系统偏好可能在按下和抬起之间送达。保留正在进行的指针操作。
+        if(this._input) { this._request(); return; }
+        if(prefersLess.matches) this._settle();
+        else this._windStart();
+      });
       this._observer = new IntersectionObserver(entries=>{
         this._visible=entries[0].isIntersecting;
         if(this._visible) this._windStart(); else this._windStop();
@@ -994,8 +1150,10 @@
       }
       p.light=illumination(this._side,this._time,fluid);
       this._painter.draw(p);
-      const x=fluid?.amount ? fluid.e[0] : lerp(p.a[0],p.b[0],p.t);
-      this._drop.style.left = ((x-67.5)/945*100 - 19).toFixed(2)+'%';
+      this._shape=fluid?.amount ? [...fluid.e] : axes(p);
+      const x=this._shape[0];
+      const left=((x-67.5)/945*100 - 19).toFixed(3)+'%';
+      if(this._drop.style.left!==left) this._drop.style.left=left;
       if (this._lastLight !== p.light) {
         this._lastLight = p.light;
         this.dispatchEvent(new CustomEvent('dewlight',{detail:p.light}));
@@ -1015,7 +1173,7 @@
       this._mode='rest';
       this._fluid=null;
       this._mix=null;
-      this._catch=0;
+      this._glide=null;
       this._audible=false;
       cancelAnimationFrame(this._frame);
       this._frame=0;
@@ -1070,13 +1228,13 @@
         this._time=0;
         this._fluid=null;
       }
-      this._catch=0;
+      this._glide=null;
       this._hold=Math.max(this._time,HOLD);
       this._played=this._time>HOLD;
       this._landed=false;
       this._mode='hold';
     }
-    _aim(target, audible=true) {
+    _aim(target, audible=true, speed=0) {
       if (!this._ready && this.hasAttribute('data-picture')) {
         const n = target ? 81 : 6;
         this._draw(between(n,n,0));
@@ -1091,6 +1249,19 @@
         this._settle(); return;
       }
       this._audible=audible && !this.muted;
+      if(this._fluid && this._mode==='drag'){
+        const from=this.position;
+        this._glide=glide(from,Number(target),speed);
+        this._mode='glide';
+        this._played=true;
+        this._landed=false;
+        this._audio.stop('scrub');
+        if(this._audible && Math.abs(from-Number(target))>.055)
+          this._audio.slide(!target,clamp(target?from:1-from));
+        this._previous=performance.now();
+        this._request();
+        return;
+      }
       this._mode = target !== this._side ? 'forward':'back';
       if (audible && this._mode==='forward' && this._time>=HOLD && this._time<IMPACT-2) {
         this._played=true;
@@ -1118,19 +1289,25 @@
       if (prefersLess.matches || document.hidden) this._settle();
     }
     _down(e) {
-      if (this._locked || this._input || e.button !== 0 || !e.isPrimary) return;
+      if (this._locked || this._input || e.button!==0 || !e.isPrimary) return;
       e.preventDefault();
       this.setAttribute('data-pointer','');
       this.focus({preventScroll:true});
-      this._prepare();
       const rect=this._canvas.getBoundingClientRect();
-      const origin=this.position;
-      const travel=rect.width*445/W;
-      const cx=rect.left + rect.width*(317+origin*445)/W;
+      const [x,y,rx,ry,skew]=this._shape||axes(this._pose());
+      const scale=rect.width/W;
+      const padding=(e.pointerType==='touch'?10:2)/scale;
+      const dy=((e.clientY-rect.top)/scale-y)/(ry+padding);
+      const dx=((e.clientX-rect.left)/scale-x-dy*skew)/(rx+padding);
+      const overDrop=dx*dx+dy*dy<=1;
+      const origin=clamp((x-317)/445);
+      this._prepare();
+      const at=performance.now();
       this._input={
         id:e.pointerId, startX:e.clientX, startY:e.clientY, startValue:this.checked,
-        rect, travel, origin, overDrop:Math.abs(e.clientX-cx) < rect.width*.177,
-        x:e.clientX, at:performance.now(), speed:0, target:origin, drag:false
+        rect, travel:scale*445, left:rect.left+scale*317, origin, overDrop,
+        slop:e.pointerType==='touch'?3:1.5, downAt:at, maxPull:0, excursion:0, armed:false,
+        x:e.clientX, at, speed:0, target:origin, path:[{p:origin,t:at}], drag:false
       };
       this._surface.setPointerCapture(e.pointerId);
       this.toggleAttribute('data-pressed',true);
@@ -1140,27 +1317,17 @@
     }
     _move(e) {
       const g=this._input;
-      if (!g || e.pointerId!==g.id || this._locked) return;
-      const dx=e.clientX-g.startX, dy=e.clientY-g.startY;
-      if (!g.drag && Math.abs(dx)<clamp(g.travel*.024,3,7)) return;
-      if (!g.drag && Math.abs(dy)>Math.abs(dx)*2 && Math.abs(dy)>15) return;
+      if (!g || e.pointerId!==g.id || this._locked || e.clientX===g.x) return;
       if (!g.drag) {
+        const dx=Math.abs(e.clientX-g.startX), dy=Math.abs(e.clientY-g.startY);
+        if (dx<g.slop || (dy>15 && dy>dx*2.5)) return;
         g.drag=true;
+        if(!this._fluid) this._fluid=new Water(this._pose(),g.origin);
         this._mode='drag';
-        if(!prefersLess.matches) this._fluid??=new Water(this._pose(),this.position);
         this._mix=null;
         this._audio.stop('water');
       }
-      const now=performance.now();
-      const elapsed=clamp(now-g.at,5,90);
-      const speed = (e.clientX-g.x)/g.travel*1000/elapsed;
-      if (e.clientX!==g.x) {
-        g.speed=lerp(g.speed,speed,.65);
-        g.x=e.clientX; g.at=now;
-      }
-      g.target=clamp(g.overDrop ? g.origin+dx/g.travel :
-        (e.clientX-g.rect.left-g.rect.width*317/W)/g.travel);
-      g.goal=atPosition(this._side,g.target);
+      follow(g,e.clientX,performance.now());
       if (!prefersLess.matches) this._audio.scrub(this._side,Math.abs(g.speed));
       this._request();
     }
@@ -1170,19 +1337,24 @@
       if (e.clientX!==g.x) this._move(e);
       if (!this.muted && context?.state!=='running') unlock();
       this._audio.stop('scrub');
-      const elapsed=performance.now()-g.at;
-      let value=!g.startValue;
+      let value=!g.startValue, speed=0;
       if (g.drag) {
-        const flick=elapsed<85 && Math.abs(g.speed)>1.35 &&
-          Math.abs(g.target-g.origin)>.105 && g.target>.055 && g.target<.945;
-        value=flick?g.speed>0:g.target>.5;
-        if (value!==this._side) this._catch=Math.max(0,g.goal-this._time);
+        const now=performance.now();
+        value=releaseTarget(g,now);
+        speed=g.speed*clamp(1-(now-g.at)/90);
+        // 松手与最后一次移动可能在同一刷新周期。先同步位置，再开始吸附。
+        const x=317+445*g.target;
+        this._time=atPosition(this._side,g.target);
+        if(Math.abs(this._fluid.e[0]-x)>.01 || !this._fluid.amount){
+          this._fluid.step(x,clamp((now-this._previous)/1000,1/120,.04),'drag',this._time,this._pose());
+          this._draw();
+        }
       } else if (Math.abs(e.clientY-g.startY)>Math.max(15,g.rect.height*.27) ||
                  Math.abs(e.clientX-g.startX)>g.rect.width*.06) {
         return this._cancel();
       }
       this._releasePointer();
-      this._aim(value);
+      this._aim(value,true,speed);
       this._commit(value);
       if (prefersLess.matches || document.hidden) this._settle();
     }
@@ -1191,6 +1363,14 @@
       this._audio.quiet();
       this._releasePointer();
       this._aim(this.checked,false);
+    }
+    _lost(e) {
+      const g=this._input;
+      if(!g || g.id!==e.pointerId || this._surface.hasPointerCapture(e.pointerId)) return;
+      // 某些内嵌浏览器在窗口外松手只报告丢失捕获，坐标还会变成 (0,0)。
+      // pointercancel、Esc、切换窗口已单独处理，正常丢失捕获按最后的有效落点完成。
+      if(!g.drag) return this._cancel(e);
+      this._up({pointerId:g.id,clientX:g.x,clientY:g.startY});
     }
     _key(e) {
       this.removeAttribute('data-pointer');
@@ -1217,16 +1397,33 @@
         more=this._time<this._hold && !prefersLess.matches;
       } else if (mode==='drag' && this._input) {
         const g=this._input;
-        if(this._fluid) {
-          dragX=this._fluid.move(g.target,dt);
-          this._time=atPosition(this._side,clamp((dragX-317)/445));
-        } else this._time=g.goal;
+        dragX=this._fluid.move(g.target);
+        this._time=atPosition(this._side,g.target);
         if (now-g.at>64) this._audio.stop('scrub',.043);
-        more=!!this._fluid || now-g.at<=64;
+        more=!prefersLess.matches || now-g.at<350;
+      } else if(mode==='glide') {
+        const snap=this._glide;
+        snap.elapsed+=Math.min(dt,.032);
+        const position=snap.at(snap.elapsed);
+        dragX=this._fluid.move(position);
+        this._time=atPosition(this._side,position);
+        if(snap.elapsed>=snap.duration) {
+          this._glide=null;
+          if(Boolean(snap.to)!==this._side) {
+            this._mode='forward';
+            this._landed=true;
+            if(this._audible) this._audio.land(this._side);
+          } else {
+            this._mode='recover';
+            this._time=0;
+            this._audio.stop('water');
+            if(this._audible && snap.duration>.09) this._audio.land(!this._side,true);
+          }
+        }
+      } else if(mode==='recover') {
+        if(this._fluid.recovery>=.21) return this._settle();
       } else if (mode==='forward') {
-        const gain=this._catch*(1-Math.exp(-dt*23));
-        this._catch-=gain;
-        this._time=Math.min(END,this._time+RATE*dt+gain);
+        this._time=Math.min(END,this._time+RATE*dt);
         if (!this._played && this._time>=HOLD) {
           this._played=true;
           if (this._audible && this._time<IMPACT-2) this._audio.slide(this._side);
@@ -1245,8 +1442,9 @@
       } else more=false;
       if(this._fluid) {
         const pose=this._pose();
-        const x=dragX??lerp(pose.a[0],pose.b[0],pose.t);
+        const x=mode==='hold'?this._fluid.e[0]:dragX??lerp(pose.a[0],pose.b[0],pose.t);
         this._fluid.step(x,dt,mode,this._time,pose);
+        if(prefersLess.matches && mode==='drag') this._fluid.amount=1;
         if(mode==='forward' && this._time>=51) this._fluid=null;
       }
       this._draw();

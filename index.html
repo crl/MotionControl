@@ -13,11 +13,11 @@
 <body>
   <div id="daylight" aria-hidden="true"></div>
   <canvas id="sun" aria-hidden="true"></canvas>
-  <div id="start" aria-live="polite">
+  <div id="start">
     <div id="progress" role="progressbar" aria-label="水滴开关加载进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-      <div class="track"><span class="sprout"></span><span class="bead"></span></div>
-      <div class="reading"><span id="activity">正在加载</span><span id="percent">0%</span></div>
+      <div class="track"></div><span id="percent">0%</span>
     </div>
+    <span id="activity" role="alert"></span>
     <button id="retry" hidden>重新加载</button>
   </div>
   <dew-switch inert aria-busy="true" aria-label="水滴开关" aria-keyshortcuts="Space Enter ArrowLeft ArrowRight M"></dew-switch>

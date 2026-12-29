@@ -16,7 +16,7 @@ const context = {
   api
 };
 vm.runInNewContext(compiled.replace('if (archive) register(archive.motion);',
-  'if (archive) { register(archive.motion); Object.assign(api,{sample,ratio,atPosition,unpack,Water,illumination}); }'),context);
+  'if (archive) { register(archive.motion); Object.assign(api,{sample,ratio,atPosition,unpack,Water,illumination,follow,releaseTarget,glide}); }'),context);
 
 test('注册水滴开关，离线页面不请求外部脚本和样式',()=>{
   assert.equal(api.tag,'dew-switch');
@@ -106,5 +106,64 @@ test('慢拖可逆，停手后水滴回圆，按住时不提前飞溅',()=>{
       assert(Math.abs(water.stretch)<.005);
     }
     assert(water.bend.every((value,i)=>i%4!==2 || value===0));
+  }
+});
+
+test('抓取保留偏移，越界回拉没有空行程，轨道按指针绝对定位',()=>{
+  const g={origin:0,target:0,overDrop:true,startValue:false,maxPull:0,excursion:0,at:0,left:100,travel:300,startX:155,x:155,speed:0,path:[{p:0,t:0}]};
+  api.follow(g,305,17);
+  assert.equal(g.target,.5);
+  api.follow(g,580,33);
+  assert.equal(g.target,1);
+  api.follow(g,579,50);
+  assert(Math.abs((1-g.target)*g.travel-1)<1e-9);
+  g.overDrop=false;
+  api.follow(g,190,67);
+  assert.equal(g.target,.3);
+  assert.equal(new api.Water(api.sample(6),0).move(.3),317+445*.3);
+});
+
+test('松手微调不反选，快滑切换，松手后位置单调到达目标',()=>{
+  const release=(origin,from,target,age=0)=>api.releaseTarget({
+    origin,target,overDrop:true,travel:300,excursion:120,at:50,path:[{p:from,t:0},{p:target,t:50}]
+  },50+age);
+  assert.equal(release(0,.85,.76),true);
+  assert.equal(release(1,.13,.24),false);
+  assert.equal(release(0,.08,.37),true);
+  assert.equal(release(0,0,.08,110),false);
+  assert.equal(release(1,.86,.69),false);
+  for(const to of [0,1]) for(const p of [.01,.19,.48,.86,.99]) {
+    for(const speed of [-9,-.2,0,.45,7]){
+      const snap=api.glide(p,to,speed);
+      let last=p;
+      for(let j=0;j<=40;j++){
+        const next=snap.at(snap.duration*j/40);
+        assert(Math.abs(next-to)<=Math.abs(last-to)+1e-9);
+        last=next;
+      }
+      assert(Math.abs(last-to)<1e-9);
+    }
+  }
+});
+
+test('两侧短拨松手即切换，在中途停顿和边缘轻抖都不误回弹',()=>{
+  for(const travel of [145,160,314,445]) for(const startValue of [false,true]){
+    const dir=startValue?-1:1, origin=Number(startValue), left=340;
+    function decide(offset,steps) {
+      const x=left+travel*(origin+offset*dir);
+      const g={startValue,origin,target:origin,overDrop:true,at:0,downAt:0,travel,
+        left,x,startX:x,speed:0,maxPull:0,excursion:0,armed:false,path:[{p:origin,t:0}]};
+      for(const [i,step] of steps.entries()) api.follow(g,x+step*dir,80*(i+1));
+      return api.releaseTarget(g,steps.length*80+800);
+    }
+    const distance=Math.ceil(Math.min(48,travel*.18));
+    for(const grip of [-.34,0,.34]){
+      assert.equal(decide(grip,[distance]),!startValue);
+      assert.equal(decide(grip,[distance,distance-5]),!startValue);
+      assert.equal(decide(grip,[travel*.47,travel*.4]),!startValue);
+      assert.equal(decide(grip,[travel*.63,travel*.2,6]),startValue);
+      assert.equal(decide(grip,[travel*.85,travel*.09]),startValue);
+    }
+    assert.equal(decide(.38,[Math.ceil(travel*.135)]),!startValue);
   }
 });
