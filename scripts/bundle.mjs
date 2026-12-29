@@ -6,6 +6,7 @@ export const root = fileURLToPath(new URL('../', import.meta.url));
 export const read = name => fs.readFileSync(path.join(root,name));
 export const text = name => read(name).toString('utf8');
 export const imageFiles = ['assets/idle.webp','assets/growth.webp','assets/decay.webp'];
+export const sheets = [...imageFiles, 'assets/garden.webp'];
 
 export function stereoPCM() {
   const wav = read('assets/water.wav');
@@ -28,7 +29,7 @@ export function bundle() {
   const archive = {
     motion:JSON.parse(text('assets/motion.json')),
     sound:stereoPCM().toString('base64'),
-    images:imageFiles.map(file=>read(file).toString('base64'))
+    images:sheets.map(file=>read(file).toString('base64'))
   };
   const source = text('src/dew-switch.js');
   const slot = '/* offline-resources */ null';

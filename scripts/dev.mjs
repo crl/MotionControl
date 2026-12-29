@@ -1,12 +1,12 @@
 import http from 'node:http';
 import path from 'node:path';
-import {read,imageFiles} from './bundle.mjs';
+import {read,sheets} from './bundle.mjs';
 
 const portArg = process.argv.indexOf('--port');
 const port = Number(portArg >= 0 ? process.argv[portArg+1] : process.env.PORT || 4173);
 if (!Number.isInteger(port) || port<1 || port>65535) throw Error('请指定有效的端口号');
 const files = new Set(['index.html','src/demo.js','src/demo.css','src/dew-switch.js',
-  'assets/motion.json','assets/preview.webp','assets/water.wav',...imageFiles]);
+  'assets/motion.json','assets/preview.webp','assets/water.wav',...sheets]);
 const type = {'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8',
   '.js':'text/javascript; charset=utf-8','.json':'application/json','.webp':'image/webp','.wav':'audio/wav'};
 

@@ -108,7 +108,7 @@
   let resources;
   function library() {
     if (resources) return resources;
-    const files = ['idle.webp','growth.webp','decay.webp'];
+    const files = ['idle.webp','growth.webp','decay.webp','garden.webp'];
     totalBytes=Object.values(INFO.sizes).reduce((a,b)=>a+b,0);
     const map = unpack(INFO);
     const sheets = files.map(loadSheet);
@@ -125,7 +125,7 @@
   function between(n, m, t) {
     if (t < 0.001) m = n, t = 0;
     if (t > 0.999) n = m, t = 0;
-    return { n, m, t, a: ellipse(n), b: ellipse(m), light: lerp(INFO.light[n], INFO.light[m], t) };
+    return { n, m, t, a: ellipse(n), b: ellipse(m) };
   }
   function sample(f) {
     // 静止阶段用更稀的采样保留花枝摇动，拖动阶段保留所有原始采样。
@@ -148,6 +148,61 @@
       spot = p * vec2(1080.0, 600.0);
       gl_Position = vec4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
     }`;
+  // 苔藓层与独立的花冠先画进同一块离屏纹理。水滴折射的是此刻的花园。
+  const bedFragment = `#version 300 es
+    precision highp float;
+    in vec2 spot;
+    uniform sampler2D layers;
+    uniform float front;
+    out vec4 result;
+    void main(){
+      vec2 size = vec2(1080.,2160.);
+      vec4 dry = texture(layers,spot/size);
+      vec4 green = texture(layers,(spot+vec2(0.,600.))/size);
+      float strand = dot(dry.rgb-green.rgb,vec3(.45,.8,.53));
+      float border = front-spot.x+31.*strand+14.*sin(spot.y*.036)
+                   + 11.*sin(spot.y*.103+spot.x*.026)+4.*sin(spot.y*.237);
+      float t = smoothstep(-30.,38.,border);
+      // 伸出草沿的蕨叶从根部向上长，避免露出悬在空中的叶尖。
+      float tip=1.-smoothstep(87.,130.,spot.y);
+      float sprout=smoothstep(-10.,57.,front-spot.x-.83*(111.-spot.y));
+      t=mix(t,sprout,tip);
+      float growth = smoothstep(-78.,52.,border);
+      dry.rgb *= mix(vec3(1.),vec3(.72,1.25,.80),growth);
+      result = mix(dry,green,t);
+    }`;
+  const flowerVertex = `#version 300 es
+    uniform vec4 seed[32], bloom[32], bend[32];
+    uniform int count;
+    out vec2 uv, offset;
+    out float fade;
+    flat out int shadow;
+    void main(){
+      const vec2 q[6]=vec2[6](vec2(-1,-1),vec2(1,-1),vec2(-1,1),
+                              vec2(-1,1),vec2(1,-1),vec2(1,1));
+      int i=gl_InstanceID % count;
+      shadow=int(gl_InstanceID<count);
+      offset=q[gl_VertexID];
+      vec4 crop=seed[i], pose=bloom[i], wind=bend[i];
+      fade=wind.z;
+      uv=(crop.xy+vec2(0.,1200.)+offset*crop.z)/vec2(1080.,2160.);
+      vec2 p=pose.xy+mat2(wind.x,wind.y,-wind.y,wind.x)*(offset*pose.zw);
+      p+=vec2(2.8,3.8)*float(shadow);
+      gl_Position=vec4(2.*p/vec2(1080.,600.)-1.,0.,1.);
+    }`;
+  const flowerFragment = `#version 300 es
+    precision highp float;
+    in vec2 uv, offset;
+    in float fade;
+    flat in int shadow;
+    uniform sampler2D layers;
+    out vec4 result;
+    void main(){
+      vec4 petal=texture(layers,uv)*fade*(1.-smoothstep(.953,1.,length(offset)));
+      if(shadow==1) result=vec4(.023,.020,.005,.164)*petal.a;
+      else result=petal;
+    }`;
+
   const fragment = `#version 300 es
     precision highp float;
     precision highp int;
@@ -180,19 +235,16 @@
     float edge(vec2 p, vec4 e, float s) {
       return (length(unitAt(p,e,s))-1.0) * min(e.z,e.w);
     }
-    void main(){
-      vec2 p = spot;
-      if(index.x == index.y || part <= 0.0) {
-        result = readAt(p,index.x); return;
-      }
-      vec4 now = mix(startE,endE,part);
-      vec2 u = unitAt(p,now,mix(tilt.x,tilt.y,part));
+    vec4 film(vec2 p,vec4 now,float slope){
+      if((index.x==index.y || part<=0.) && now==startE && slope==tilt.x)
+        return readAt(p,index.x);
+      vec2 u=unitAt(p,now,slope);
       float d = (length(u)-1.0)*min(now.z,now.w);
       vec4 drop = vec4(0.0);
       if(d < 9.0) {
         drop = mix(readAt(toPixel(u,startE,tilt.x),index.x),
                    readAt(toPixel(u,endE,tilt.y),index.y),part);
-        if (d < 1.0) { result = drop; return; }
+        if (d < 1.0) return drop;
       }
       float alpha = part;
       if(d < 60.0) {
@@ -201,63 +253,231 @@
         alpha = part*b / max(0.0001, (1.0-part)*a + part*b);
       }
       vec4 garden = mix(readAt(p,index.x), readAt(p,index.y), alpha);
-      result = d < 9.0 ? mix(drop,garden,smoothstep(1.0,9.0,d)) : garden;
+      return d < 9.0 ? mix(drop,garden,smoothstep(1.0,9.0,d)) : garden;
+    }
+    uniform sampler2D landscape, layers;
+    uniform vec4 liveE;
+    // 占比、侧倾、带方向的速度、弹性形变量
+    uniform vec4 motion;
+    uniform float ripple, splash, moisture;
+    const vec2 size=vec2(1080.,600.);
+    float bell(float x) { return exp(-x*x); }
+    float glow(vec2 x) { return exp(-dot(x,x)); }
+    vec4 bed(vec2 p){ return textureLod(landscape,p/size,0.); }
+    // 单层折射模型。入射方向垂直画面，水的折射率取 1.333。
+    vec4 water(vec2 p, vec2 u, vec4 e, float slope){
+      vec4 ground=bed(p);
+      vec2 shade=unitAt(p-vec2(18.,24.),e,slope);
+      ground.rgb*=1.-.39*(1.-smoothstep(.87,1.17,length(shade)));
+      float r=length(u);
+      if(r>1.52) return ground;
+      vec2 a=u/max(.0001,r);
+      float incoming=dot(a,vec2(-.7071,-.7071));
+      float outgoing=-incoming;
+      float pool=glow((u-vec2(.45,1.)) / vec2(.40,.198));
+      float focus=sin(spot.x*.063+spot.y*.182)+sin(spot.x*.144-spot.y*.081+.6*sin(spot.x*.225));
+      float refractedLight=pool*(.70+.37*bell(focus*2.1))+
+            .67*bell((r-1.07)/.062)*smoothstep(.74,1.,outgoing);
+      ground.rgb+=refractedLight*ground.rgb*vec3(.90,.75,.11);
+      if(r>1.01) return ground;
+
+      float z=sqrt(max(.0001,1.-r*r));
+      vec3 N=normalize(vec3(u,z));
+      vec3 T=refract(vec3(0.,0.,-1.),N,1./1.333);
+      vec2 through=u+T.xy*(1.11*z+.32+.29*pow(1.-z,2.))/max(.1,-T.z);
+      through.x+=motion.z*.028*(1.-r*r);
+      through.y+=ripple*.014*(u.x*u.x-u.y*u.y);
+      vec2 target=toPixel(through,e,slope);
+      vec2 prism=a*(.22+.70*r*r);
+      vec3 c=bed(target).rgb;
+      vec3 left=bed(target-prism).rgb, right=bed(target+prism).rgb;
+      c=vec3(mix(c.r,left.r,.58),c.g,mix(c.b,right.b,.58));
+      c=mix(c,(left+right+bed(target+prism.yx).rgb+bed(target-prism.yx).rgb)*.25,.35);
+      // 将小尺度纹理还给被放大的苔藓，保持中心通透。
+      vec3 diffuse=(bed(target+vec2(2.7,2.)).rgb+bed(target-vec2(2.7,2.)).rgb+
+                   bed(target+vec2(2.,-2.7)).rgb+bed(target-vec2(2.,-2.7)).rgb)*.25;
+      c+=clamp(c-diffuse,vec3(-.14),vec3(.14))*.39;
+      c=c*vec3(.975,.98,.938)+vec3(.003,.004,.019);
+      float rim=smoothstep(.70,1.,r);
+      float sky=pow(1.-z,2.3);
+      float lightSide=smoothstep(.16,1.,incoming);
+      float exitSide=smoothstep(.04,1.,outgoing);
+      vec3 key=mix(vec3(.935,.853,.65),vec3(.749,.939,.687),moisture);
+      vec3 haze=mix(vec3(.79,.832,.89),key,lightSide);
+      float fresnel=.01+sky*.54+rim*(.06+.104*lightSide+.044*exitSide);
+      c=mix(c,haze,clamp(fresnel,0.,.91));
+      // 原素材中分离出的窗户反射，按曲面与观察角度连续重投影。
+      float phase=clamp((e.x-317.)/445.,0.,1.);
+      vec2 shift=vec2((phase-.5)*.126+motion.z*.04,.02*ripple-.028*motion.w);
+      vec2 mirror=u+shift*(1.-r*r)+.115*vec2(u.y,-u.x)*(phase-.5+motion.z*.43);
+      vec2 map=vec2(540.,1980.)+clamp(mirror,vec2(-1.),vec2(1.))*178.;
+      vec4 windowLight=textureLod(layers,map/vec2(1080.,2160.),0.);
+      c=c*(1.-windowLight.a)+windowLight.rgb;
+      float ring=bell((r-.987)/.007)*(.21+.58*lightSide+.44*exitSide)+
+                 bell((r-.95)/.021)*(.12+.17*lightSide);
+      c=mix(c,haze,min(.92,ring));
+      float foot=bell((r-.922)/.050)*smoothstep(.452,1.,a.y);
+      c=mix(c,vec3(.805,.853,.882),foot*(.25+.44*motion.w));
+      float gleam=bell((r-.93)/.007)*pow(max(0.,outgoing),11.);
+      c=mix(c,vec3(.96,.92,.78),gleam*.65);
+      c+=glow((u-vec2(.39,.72))/vec2(.32,.25))*vec3(.15,.14,.023);
+      // 松手回弹后接回静止水面的细节。手指未松开时始终只显示一次实时折射。
+      if(splash>0.){
+        bool rightEnd=phase>.5;
+        vec4 home=rightEnd?vec4(762.,282.,165.,157.):vec4(317.,279.,173.,162.);
+        vec2 base=u+vec2((e.x-home.x)*.0021,(e.y-home.y)*.001)*(1.-r*r);
+        vec3 endpoint=readAt(toPixel(base,home,0.),rightEnd?81:6).rgb;
+        c=mix(c,endpoint,splash*(.97-.16*motion.w));
+      }
+      return mix(vec4(c,1.),ground,smoothstep(.993,1.004,r));
+    }
+    // 左上方的斜射光在弯曲的表面形成窄弧，亮芯只落在弧线的一小段上。
+    vec4 sunlight(vec4 color,vec2 u){
+      float r=length(u);
+      float angle=dot(u/max(.001,r),vec2(-.707107,-.707107));
+      float slant=smoothstep(.2,1.,angle)*smoothstep(.49,.97,r)*(1.-smoothstep(.977,1.023,r));
+      float streak=bell((r-.833-.024*u.x)/.013)*pow(max(0.,angle),24.);
+      float pin=glow((u-vec2(-.549,-.621))/vec2(.043,.033));
+      float flare=glow((u-vec2(-.54,-.63))/vec2(.204,.188));
+      color.rgb=mix(color.rgb,mix(vec3(.997,.844,.425),vec3(.638,.949,.489),moisture)*color.a,.125*slant+.075*flare);
+      color.rgb=mix(color.rgb,mix(vec3(1.,.916,.645),vec3(.816,.996,.729),moisture)*color.a,min(.81,.39*streak+.63*pin));
+      float falloff=1.-smoothstep(195.,930.,spot.x*.764+spot.y*.646);
+      vec3 beam=mix(vec3(1.,.824,.371),vec3(.675,1.,.522),moisture);
+      color.rgb+=falloff*.078*beam*max(vec3(0.),vec3(color.a)-color.rgb);
+      return color;
+    }
+    void main(){
+      vec2 p=spot;
+      vec4 now=mix(startE,endE,part);
+      float slope=mix(tilt.x,tilt.y,part);
+      float amount=motion.x;
+      if(amount>0.) { now=liveE; slope=motion.y; }
+      vec2 u=unitAt(p,now,slope);
+      vec4 c=vec4(0.);
+      if(amount<1.) c=film(p,now,slope);
+      if(amount>0.){
+        vec2 shape=u;
+        shape.x+=.022*motion.z*(1.-u.y*u.y);
+        shape.y+=.013*ripple*(u.x*u.x-.25);
+        vec4 simulated=water(p,shape,now,slope);
+        // 仅松手后让原片的飞溅小水珠越过草沿，拖动期间不会倒放飞溅。
+        if(splash>0. && abs(u.x)>1.01){
+          vec2 d=vec2(max(0.,abs(p.x-540.)-251.),p.y-306.);
+          float border=smoothstep(204.,231.,length(d));
+          if(border>0.) simulated=mix(simulated,film(p,now,slope),border*splash);
+        }
+        c=mix(c,simulated,amount);
+        u=mix(u,shape,amount);
+      }
+      result=sunlight(c,u);
     }`;
 
+
   function gpu(canvas, gl, table) {
-    const shaders = [];
-    const program = gl.createProgram(), textures = [];
-    for (const [type, text] of [[gl.VERTEX_SHADER, vertex],[gl.FRAGMENT_SHADER, fragment]]) {
-      const sh = gl.createShader(type);
-      shaders.push(sh);
-      gl.shaderSource(sh, text);
-      gl.compileShader(sh);
-      gl.attachShader(program, sh);
+    function compile(vs,fs) {
+      const program=gl.createProgram();
+      for (const [type,text] of [[gl.VERTEX_SHADER,vs],[gl.FRAGMENT_SHADER,fs]]) {
+        const shader=gl.createShader(type);
+        gl.shaderSource(shader,text);
+        gl.compileShader(shader);
+        gl.attachShader(program,shader);
+        gl.deleteShader(shader);
+      }
+      gl.linkProgram(program);
+      if (!gl.getProgramParameter(program,gl.LINK_STATUS)) {
+        const log=gl.getAttachedShaders(program).map(s=>gl.getShaderInfoLog(s)).join(' ');
+        throw Error(log+gl.getProgramInfoLog(program));
+      }
+      return program;
     }
-    gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS))
-      throw Error(shaders.map(s => gl.getShaderInfoLog(s)).join(' ') + gl.getProgramInfoLog(program));
-    shaders.forEach(s => gl.deleteShader(s));
-    gl.useProgram(program);
-    const u = name => gl.getUniformLocation(program, name);
-    const index = u('index'), a = u('startE'), b = u('endE'), tilt = u('tilt'), t = u('part');
+    const textures=[];
+    const program=compile(vertex,fragment);
+    // 不翻转离屏图，便于用同一套从左上到右下的素材坐标采样。
+    const bed=compile(vertex.replace('1.0 - p.y * 2.0','p.y * 2.0 - 1.0'),bedFragment);
+    const flowers=compile(flowerVertex,flowerFragment);
+    const u = name => gl.getUniformLocation(program,name);
+    const index=u('index'), a=u('startE'), b=u('endE'), tilt=u('tilt'), t=u('part');
+    const liveE=u('liveE'), motion=u('motion'), ripple=u('ripple'), splash=u('splash'), moisture=u('moisture');
+    const front=gl.getUniformLocation(bed,'front');
+    const bloom=gl.getUniformLocation(flowers,'bloom[0]'), bend=gl.getUniformLocation(flowers,'bend[0]');
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.BLEND);
-    for (let i = 0; i < 4; i++) {
+    gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(program);
+    const slots=['cells','sheet0','sheet1','sheet2','layers','landscape'];
+    for (let i = 0; i < slots.length; i++) {
       const obj = gl.createTexture();
       textures.push(obj);
-      gl.activeTexture(gl.TEXTURE0 + i);
-      gl.bindTexture(gl.TEXTURE_2D, obj);
-      for (const p of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, p, gl.CLAMP_TO_EDGE);
-      for (const p of [gl.TEXTURE_MAG_FILTER, gl.TEXTURE_MIN_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, i ? gl.LINEAR : gl.NEAREST);
-      gl.uniform1i(u(i ? 'sheet' + (i-1) : 'cells'),i);
+      gl.activeTexture(gl.TEXTURE0+i);
+      gl.bindTexture(gl.TEXTURE_2D,obj);
+      for (const p of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D,p,gl.CLAMP_TO_EDGE);
+      for (const p of [gl.TEXTURE_MAG_FILTER,gl.TEXTURE_MIN_FILTER]) gl.texParameteri(gl.TEXTURE_2D,p,i?gl.LINEAR:gl.NEAREST);
+      gl.uniform1i(u(slots[i]),i);
       if (!i) {
-        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);
         gl.texImage2D(gl.TEXTURE_2D,0,gl.R16UI,COLS,150*ROWS,0,gl.RED_INTEGER,gl.UNSIGNED_SHORT,table);
       } else {
-        gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+        gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,i===5?W:1,i===5?H:1,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
       }
     }
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    const fbo=gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER,fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,textures[5],0);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)
+      throw Error('Cannot allocate garden buffer');
+    gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,true);
+    for(const shader of [bed,flowers]) {
+      gl.useProgram(shader);
+      gl.uniform1i(gl.getUniformLocation(shader,'layers'),4);
+    }
+    gl.uniform1i(gl.getUniformLocation(flowers,'count'),INFO.flowers.length);
+    gl.uniform4fv(gl.getUniformLocation(flowers,'seed[0]'),new Float32Array(INFO.flowers.flat()));
+    function paintGarden(water){
+      gl.bindFramebuffer(gl.FRAMEBUFFER,fbo);
+      gl.viewport(0,0,W,H);
+      gl.useProgram(bed);
+      gl.uniform1f(front,water.front);
+      gl.drawArrays(gl.TRIANGLES,0,3);
+      gl.enable(gl.BLEND);
+      gl.useProgram(flowers);
+      gl.uniform4fv(bloom,water.bloom);
+      gl.uniform4fv(bend,water.bend);
+      gl.drawArraysInstanced(gl.TRIANGLES,0,6,INFO.flowers.length*2);
+      gl.disable(gl.BLEND);
+      gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+    }
     return {
       load(i,img) {
-        gl.activeTexture(gl.TEXTURE1 + i);
+        gl.activeTexture(gl.TEXTURE1+i);
         gl.bindTexture(gl.TEXTURE_2D,textures[i+1]);
         gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);
         if (gl.getError() !== gl.NO_ERROR) throw Error('Texture allocation failed');
       },
       draw(p) {
+        const water=p.fluid;
+        if(water?.amount) paintGarden(water);
+        gl.useProgram(program);
         gl.viewport(0,0,canvas.width,canvas.height);
         gl.uniform2i(index,p.n,p.m);
         gl.uniform4f(a,p.a[0],p.a[1],p.a[2],p.a[3]);
         gl.uniform4f(b,p.b[0],p.b[1],p.b[2],p.b[3]);
         gl.uniform2f(tilt,p.a[4],p.b[4]);
         gl.uniform1f(t,p.t);
+        gl.uniform1f(moisture,p.light);
+        if(water) {
+          const e=water.e;
+          gl.uniform4f(liveE,e[0],e[1],e[2],e[3]);
+          gl.uniform4f(motion,water.amount,e[4],water.speed,water.stretch);
+          gl.uniform1f(ripple,water.ripple);
+          gl.uniform1f(splash,water.splash);
+        } else gl.uniform4f(motion,0,0,0,0);
         gl.drawArrays(gl.TRIANGLES,0,3);
       },
       destroy() {
-        textures.forEach(x => gl.deleteTexture(x));
-        gl.deleteProgram(program);
+        gl.deleteFramebuffer(fbo);
+        textures.forEach(x=>gl.deleteTexture(x));
+        for (const p of [program,bed,flowers]) gl.deleteProgram(p);
       }
     };
   }
@@ -447,6 +667,10 @@
   }
 
   const HOLD = 6.15, IMPACT = 26.12, END = 75;
+  function illumination(side,time,fluid) {
+    const natural=side?1-smooth(clamp((time-10)/16)):smooth(clamp((time-15)/20));
+    return fluid?.amount ? lerp(natural,fluid.wet,fluid.amount) : natural;
+  }
   function ratio(side, time) {
     const p = sample((side ? 81 : 6) + clamp(time,0,END));
     return clamp((lerp(p.a[0],p.b[0],p.t) - 317) / 445);
@@ -466,6 +690,81 @@
       last=n; time=i;
     }
     return 28;
+  }
+
+  // 指针只指定水滴的水平位置。长短轴、侧倾和草地的湿润速度各自独立。
+  // 固定最大积分步长，避免低帧率下弹簧过冲或反向拖动时突然跳变。
+  const axes = p => p.a.map((v,i)=>lerp(v,p.b[i],p.t));
+  class Water {
+    constructor(start, position) {
+      this.start=start;
+      this.e=axes(start);
+      this.initialX=this.e[0];
+      this.wet=position;
+      this.age=this.amount=this.speed=this.stretch=this.splash=this.ripple=0;
+      this.v=new Float32Array(5);
+      this.bloom=new Float32Array(INFO.flowers.length*4);
+      this.bend=new Float32Array(INFO.flowers.length*4);
+    }
+    move(target,dt) {
+      const end=317+445*target;
+      const previous=this.e[0];
+      const x=lerp(previous,end,1-Math.exp(-46*dt));
+      return Math.abs(end-x)<.035 ? end : x;
+    }
+    step(x,dt,mode,time,pose) {
+      if (!dt) return;
+      this.age+=dt;
+      const fwd=mode==='forward', back=mode==='back';
+      const recorded=axes(pose);
+      const join=fwd?smooth(clamp((time-25)/5)):back?smooth(clamp((11-time)/8)):0;
+      if(back) x=lerp(clamp(x,317,762),x,join);
+      const distance=x-this.e[0], t=clamp((x-317)/445);
+      const velocity=clamp(distance/(dt*890),-1,1);
+      const speedBefore=this.speed;
+      this.speed=lerp(this.speed,velocity,1-Math.exp(-dt*20));
+      this.stretch=lerp(this.stretch,Math.abs(this.speed),1-Math.exp(-dt*15));
+      this.wet=lerp(this.wet,t,1-Math.exp(-dt*12.6));
+      this.front=-78+1236*this.wet+56*Math.sin(this.wet*2*Math.PI);
+      const impulse=this.speed-speedBefore;
+      this.ripple=clamp(this.ripple*Math.exp(-dt*9)+impulse*1.75,-1,1);
+      const e=this.e, v=this.v, pull=this.stretch;
+      e[0]=x;
+      const ideal=[x,288+2*t+6*pull,185-6*t+22*pull,165-4*t-21*pull,14*this.speed+7*this.ripple];
+      const n=Math.ceil(dt*180), h=dt/n;
+      for(let step=0;step<n;step++){
+        for(let i=1;i<=4;i++){
+          v[i]+=((ideal[i]-e[i])*640-28*v[i])*h;
+          e[i]+=v[i]*h;
+        }
+      }
+      for(let i=1;i<=4;i++) e[i]=lerp(e[i],recorded[i],join);
+      this.splash=fwd?smooth(clamp((time-28)/4)):0;
+      const enter=smooth(clamp(Math.max(this.age/.14,Math.abs(x-this.initialX)/56)));
+      const leave=back?smooth(clamp((10-time)/8)):fwd?smooth(clamp((time-38)/13)):0;
+      this.amount=enter*(1-leave);
+      this.plants();
+    }
+    plants() {
+      for(let i=0;i<INFO.flowers.length;i++) {
+        const [x,y,r,kind]=INFO.flowers[i];
+        const delay=17*Math.sin(x*.073+y*.124)+kind*6;
+        const opening=clamp((this.front-x+10-delay)/(100+r));
+        const full=smooth(opening), unfolding=1-full;
+        const wind=Math.sin(this.age*3.04+x*.013+y*.009)*.029+
+                   Math.sin(this.age*5.71+i)*.010;
+        const lean=wind+unfolding*Math.sin(i*3.59)*.27-this.speed*.064;
+        const angle=lean+unfolding*(.23+.24*Math.cos(i*2.7));
+        const k=i*4, scale=r*(.24+full*.76);
+        this.bloom[k]=x+lean*r*1.4;
+        this.bloom[k+1]=y+r*(.93*unfolding+wind*.24);
+        this.bloom[k+2]=scale*(.67+full*.33);
+        this.bloom[k+3]=scale;
+        this.bend[k]=Math.cos(angle);
+        this.bend[k+1]=Math.sin(angle);
+        this.bend[k+2]=smooth(clamp(opening*3.4));
+      }
+    }
   }
 
   const template = document.createElement('template');
@@ -536,7 +835,10 @@
     get value() { return this.getAttribute('value') ?? 'on'; }
     set value(v) { this.setAttribute('value',String(v)); }
     get _locked() { return this.disabled || this._fieldDisabled; }
-    get position() { return ratio(this._side,this._time); }
+    get position() {
+      if(this._fluid?.amount) return clamp((this._fluid.e[0]-317)/445);
+      return ratio(this._side,this._time);
+    }
     get animating() { return this._mode !== 'rest'; }
     toggle(force = !this.checked) { this.checked = Boolean(force); return this.checked; }
 
@@ -658,6 +960,7 @@
         if (!document.hidden) await new Promise(resolve=>requestAnimationFrame(resolve));
         if (signal.aborted || painter!==this._painter) return;
         painter.load(2,imgs[2]);
+        painter.load(3,imgs[3]);
         this._ready=true;
         this._draw();
         this._request();
@@ -683,8 +986,15 @@
         if (f<1) p=between(this._mix.old,p.t<.5?p.n:p.m,smooth(f));
         else this._mix=null;
       }
+      // 环境光连续计算，拖动时跟随苔藓湿度，点击时使用连续的生长时间。
+      const fluid=!force && this._fluid;
+      if(fluid?.amount) {
+        if(this._mode==='drag' && fluid.amount<1) p={...fluid.start};
+        p.fluid=fluid;
+      }
+      p.light=illumination(this._side,this._time,fluid);
       this._painter.draw(p);
-      const x = lerp(p.a[0],p.b[0],p.t);
+      const x=fluid?.amount ? fluid.e[0] : lerp(p.a[0],p.b[0],p.t);
       this._drop.style.left = ((x-67.5)/945*100 - 19).toFixed(2)+'%';
       if (this._lastLight !== p.light) {
         this._lastLight = p.light;
@@ -703,6 +1013,7 @@
       this._side=this.checked;
       this._time=0;
       this._mode='rest';
+      this._fluid=null;
       this._mix=null;
       this._catch=0;
       this._audible=false;
@@ -757,6 +1068,7 @@
           this._mix={old:last.t<.5?last.n:last.m,start:performance.now()};
         this._side=!this._side;
         this._time=0;
+        this._fluid=null;
       }
       this._catch=0;
       this._hold=Math.max(this._time,HOLD);
@@ -835,6 +1147,8 @@
       if (!g.drag) {
         g.drag=true;
         this._mode='drag';
+        if(!prefersLess.matches) this._fluid??=new Water(this._pose(),this.position);
+        this._mix=null;
         this._audio.stop('water');
       }
       const now=performance.now();
@@ -897,16 +1211,18 @@
       const dt=clamp((now-this._previous)/1000,0,.09);
       this._previous=now;
       const mode=this._mode;
-      let more=true;
+      let more=true, dragX;
       if (mode==='hold') {
         if (!prefersLess.matches) this._time=Math.min(this._hold,this._time+RATE*dt);
         more=this._time<this._hold && !prefersLess.matches;
       } else if (mode==='drag' && this._input) {
         const g=this._input;
-        this._time=lerp(this._time,g.goal,1-Math.exp(-dt*36));
-        if (Math.abs(this._time-g.goal)<.009 || prefersLess.matches) this._time=g.goal;
+        if(this._fluid) {
+          dragX=this._fluid.move(g.target,dt);
+          this._time=atPosition(this._side,clamp((dragX-317)/445));
+        } else this._time=g.goal;
         if (now-g.at>64) this._audio.stop('scrub',.043);
-        more=this._time!==g.goal || now-g.at<=64;
+        more=!!this._fluid || now-g.at<=64;
       } else if (mode==='forward') {
         const gain=this._catch*(1-Math.exp(-dt*23));
         this._catch-=gain;
@@ -927,6 +1243,12 @@
           return this._settle();
         }
       } else more=false;
+      if(this._fluid) {
+        const pose=this._pose();
+        const x=dragX??lerp(pose.a[0],pose.b[0],pose.t);
+        this._fluid.step(x,dt,mode,this._time,pose);
+        if(mode==='forward' && this._time>=51) this._fluid=null;
+      }
       this._draw();
       if (more || this._mix) this._frame=requestAnimationFrame(this._tick);
     }
