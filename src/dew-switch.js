@@ -13,9 +13,7 @@
     const script = document.createElement('script');
     script.src = new URL('../dist/dew-switch.js',scriptURL).href;
     script.onerror = () => {
-      const hint = document.createElement('p');
-      hint.textContent = '本地运行请先执行 npm run build，或使用 npm run dev。';
-      document.body.appendChild(hint);
+      failed('请先运行 npm run build 或 npm run dev');
     };
     document.head.appendChild(script);
     return;
@@ -56,23 +54,69 @@
     return table;
   }
 
-  function loadSheet(data, i) {
+  // 统计流中已读取的真实字节数。离线时按已解码素材的体积推进进度。
+  const transferred = new Map();
+  let totalBytes=0, lastPercent=-1;
+  function updateProgress(file, loaded) {
+    transferred.set(file,loaded);
+    let current=0;
+    for (const size of transferred.values()) current+=size;
+    const percent=Math.min(100,Math.floor(current*100/Math.max(1,totalBytes)));
+    if (percent<=lastPercent) return;
+    lastPercent=percent;
+    document.dispatchEvent(new CustomEvent('dewprogress',{detail:{current,total:totalBytes,percent}}));
+  }
+  function failed(detail) {
+    document.dispatchEvent(new CustomEvent('dewerror',{detail}));
+  }
+  async function download(file) {
+    const res=await fetch(asset(file));
+    if (!res.ok) throw Error(file+' returned '+res.status);
+    const size=INFO.sizes[file];
+    if (!res.body?.getReader) {
+      const data=new Uint8Array(await res.arrayBuffer());
+      updateProgress(file,size);
+      return data;
+    }
+    const reader=res.body.getReader(), chunks=[];
+    let count=0;
+    for (;;) {
+      const {done,value}=await reader.read();
+      if (done) break;
+      chunks.push(value); count+=value.byteLength;
+      updateProgress(file,Math.min(size,count));
+    }
+    const joined=new Uint8Array(count);
+    let offset=0;
+    for(const chunk of chunks) { joined.set(chunk,offset); offset+=chunk.byteLength; }
+    updateProgress(file,size);
+    return joined;
+  }
+  async function loadSheet(file, i) {
     const img = new Image();
-    img.decoding = 'async';
-    img.fetchPriority = i===0 ? 'high' : 'auto';
-    img.src = archive ? 'data:image/webp;base64,'+data : asset(data);
-    return img.decode().then(() => img);
+    img.decoding='async';
+    const url=archive ? null : URL.createObjectURL(new Blob([await download(file)],{type:'image/webp'}));
+    try {
+      img.src = url ?? 'data:image/webp;base64,'+archive.images[i];
+      await img.decode();
+      if (archive) updateProgress(file,INFO.sizes[file]);
+      return img;
+    } finally {
+      if (url) URL.revokeObjectURL(url);
+    }
   }
   let resources;
   function library() {
     if (resources) return resources;
+    const files = ['idle.webp','growth.webp','decay.webp'];
+    totalBytes=Object.values(INFO.sizes).reduce((a,b)=>a+b,0);
     const map = unpack(INFO);
-    const sheets = (archive?.images ?? ['idle.webp','growth.webp','decay.webp']).map(loadSheet);
-    return resources = {
-      map,
-      first: sheets[0],
-      ready: Promise.all(sheets)
-    };
+    const sheets = files.map(loadSheet);
+    const sound=archive ? Promise.resolve() : loadSound().catch(()=>{});
+    const audioReady=sound.then(()=>updateProgress('water.wav',INFO.sizes['water.wav']));
+    const ready=Promise.all([...sheets,audioReady]);
+    ready.catch(()=>failed('素材加载失败，请重试'));
+    return resources = { map, first:sheets[0], ready };
   }
   function ellipse(n) {
     const [x, y, a, b, s] = INFO.ellipses[n];
@@ -313,9 +357,7 @@
     }
   }
   async function loadSound() {
-    const response = await fetch(asset('water.wav'));
-    if (!response.ok) throw Error('Sound unavailable');
-    const data = new Uint8Array(await response.arrayBuffer());
+    const data = await download('water.wav');
     const view = new DataView(data.buffer);
     for (let pos=12; pos+8<=data.length;) {
       const len=view.getUint32(pos+4,true);
@@ -536,6 +578,7 @@
       });
       this._observer.observe(this);
       this.ready = this._init(signal);
+      this.ready.catch(()=>failed('画面加载失败，请重试'));
     }
     disconnectedCallback() {
       this._abort?.abort();
@@ -611,7 +654,10 @@
         this.setAttribute('data-picture','');
         const imgs = await lib.ready;
         if (signal.aborted || painter!==this._painter) return;
-        painter.load(1,imgs[1]); painter.load(2,imgs[2]);
+        painter.load(1,imgs[1]);
+        if (!document.hidden) await new Promise(resolve=>requestAnimationFrame(resolve));
+        if (signal.aborted || painter!==this._painter) return;
+        painter.load(2,imgs[2]);
         this._ready=true;
         this._draw();
         this._request();
@@ -897,7 +943,6 @@
     fetch(asset('motion.json'),{priority:'high'})
       .then(r=>{ if (!r.ok) throw Error('Motion unavailable'); return r.json(); })
       .then(register)
-      .catch(err=>console.error('水滴开关加载失败',err));
-    loadSound().catch(()=>{ /* 声音加载失败时，仍可正常操作 */ });
+      .catch(()=>failed('素材加载失败，请重试'));
   }
 })();

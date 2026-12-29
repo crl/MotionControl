@@ -25,8 +25,43 @@ dew-switch {
   dew-switch { width:100vw; max-width:1080px }
 }
 noscript { position:fixed; inset:50% 0 auto; color:#38342e; text-align:center }
-/* Fallback */
-dew-switch:not([data-picture]) {
-  background: url(../assets/preview.webp) center / contain no-repeat;
-  cursor:progress;
+body { font: 14px/1.4 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif }
+dew-switch { opacity:0; pointer-events:none; transition:opacity .32s ease-out }
+.ready dew-switch { opacity:1; pointer-events:auto }
+#start {
+  position:fixed; z-index:2; left:50%; top:50%; transform:translate(-50%,-50%);
+  width:clamp(188px,38vw,264px); color:#424337; transition:opacity .2s;
+}
+.ready #start { opacity:0; visibility:hidden; pointer-events:none }
+#progress { --loaded:0%; padding:14px 0 0 }
+.track {
+  position:relative; height:7px; border-radius:20px; margin:0 2px;
+  background:linear-gradient(180deg,#a39a87,#b5ac9d);
+  box-shadow:inset 0 1px 3px #4d422b32,0 1px 1px #ffffff80;
+}
+.sprout {
+  position:absolute; inset:0 auto 0 0; width:var(--loaded); transition:width .13s linear;
+  background:linear-gradient(180deg,#80a451,#567830 70%,#4b652c); border-radius:inherit;
+}
+.bead {
+  position:absolute; top:50%; left:var(--loaded); width:29px; aspect-ratio:1;
+  border-radius:50%; transform:translate(-50%,-53%); transition:left .13s linear;
+  background:
+    radial-gradient(ellipse 16% 10% at 30% 20%,#fff 4%,transparent 100%),
+    radial-gradient(ellipse 17% 16% at 76% 78%,#fff7c3c2,transparent),
+    radial-gradient(ellipse at 51% 48%,#ffffff10 0,#e8efdb40 35%,#ffffff72 59%,#ffffffbf 65%,#969d736b 68%,transparent 72%);
+  box-shadow:inset 1px 2px 1px #ffffffcf,inset 0 -2px 1px #fffffff0,
+    inset 0 0 5px 2px #56564070,2px 5px 8px #3f411b36;
+  -webkit-backdrop-filter:blur(.6px); backdrop-filter:blur(.6px);
+}
+.bead:before {
+  content:''; position:absolute; left:25%; top:13%; width:33%; height:18%; border-radius:60%;
+  transform:rotate(-28deg); background:linear-gradient(180deg,white,#ffffff69);
+}
+.reading { display:flex; align-items:center; justify-content:space-between; gap:1em; margin-top:21px; font-size:13px; letter-spacing:.07em }
+#percent { font-variant-numeric:tabular-nums; letter-spacing:.015em }
+.failed .track, .failed #percent { display:none }
+#retry { margin-top:12px; border:1px solid #59604a; border-radius:20px; padding:7px 16px; color:inherit; background:#ffffff30; cursor:pointer; font:inherit }
+@media (prefers-reduced-motion: reduce) {
+  .sprout, .bead, dew-switch, #start { transition:none }
 }
